@@ -1,0 +1,17 @@
+{
+  "name": "kr-relay",
+  "version": "0.1.0",
+  "author": "kotop21",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "build:release": "bun run scripts/build.ts --release",
+    "check": "bun run scripts/check.ts",
+    "lint": "bun run scripts/lint.ts",
+    "test": "bun run scripts/test.ts",
+    "run": "bun run scripts/run.ts",
+    "clean": "bun run scripts/clean.ts",
+    "verify": "bun run lint && bun run test && bun run build"
+  }
+}

@@ -1,0 +1,8 @@
+.cache/
+target/
+logs/
+*.log
+*.log.gz
+kr-relay.toml
+node_modules/
+.DS_Store
