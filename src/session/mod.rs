@@ -1,20 +1,31 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoomId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub u64);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LobbyStatus {
+    Open,
+    InGame,
+    Private,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomInfo {
     pub id: RoomId,
-    pub name: String,
+    pub host_name: String,
     pub host: PeerId,
+    pub status: LobbyStatus,
+    pub is_private: bool,
     pub player_count: usize,
     pub max_players: usize,
 }
@@ -48,17 +59,29 @@ impl RoomManager {
         }
     }
 
-    pub async fn create_room(&self, name: String, host: PeerId) -> Result<RoomInfo, SessionError> {
+    pub async fn create_room(
+        &self,
+        host_name: String,
+        host: PeerId,
+        is_private: bool,
+    ) -> Result<RoomInfo, SessionError> {
         let mut store = self.inner.write().await;
         if store.rooms.len() >= self.max_rooms {
             return Err(SessionError::CapacityReached(self.max_rooms));
         }
         store.next_id += 1;
         let id = RoomId(store.next_id);
+        let status = if is_private {
+            LobbyStatus::Private
+        } else {
+            LobbyStatus::Open
+        };
         let info = RoomInfo {
             id,
-            name,
+            host_name,
             host,
+            status,
+            is_private,
             player_count: 1,
             max_players: self.max_players_per_room,
         };
@@ -74,6 +97,20 @@ impl RoomManager {
     pub async fn active_count(&self) -> usize {
         self.inner.read().await.rooms.len()
     }
+
+    pub async fn snapshot(&self) -> Vec<RoomInfo> {
+        self.inner.read().await.rooms.values().cloned().collect()
+    }
+
+    pub async fn total_players(&self) -> usize {
+        self.inner
+            .read()
+            .await
+            .rooms
+            .values()
+            .map(|r| r.player_count)
+            .sum()
+    }
 }
 
 #[cfg(test)]
@@ -81,12 +118,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn enforces_room_capacity() -> Result<(), SessionError> {
+    async fn enforces_room_capacity_and_tracks_players() -> Result<(), SessionError> {
         let mgr = RoomManager::new(1, 8);
-        let r1 = mgr.create_room("Match 1".to_owned(), PeerId(1)).await?;
+        let r1 = mgr
+            .create_room("kotop21".to_owned(), PeerId(1), false)
+            .await?;
         assert_eq!(mgr.active_count().await, 1);
+        assert_eq!(mgr.total_players().await, 1);
+        assert_eq!(r1.status, LobbyStatus::Open);
         assert!(
-            mgr.create_room("Match 2".to_owned(), PeerId(2))
+            mgr.create_room("other".to_owned(), PeerId(2), true)
                 .await
                 .is_err()
         );

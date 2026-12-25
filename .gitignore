@@ -1,5 +1,6 @@
 .cache/
 target/
+build/
 logs/
 *.log
 *.log.gz

@@ -10,13 +10,15 @@ const DEFAULT_CONFIG_TEMPLATE: &str = r#"# kr-relay configuration file.
 # Automatically created on first launch. Edit and restart kr-relay to apply changes.
 
 [server]
-name = "Community Relay"
-region = "global"
+# Optional custom label displayed after the region slot (e.g. "Ukraine-1 | by kotop21").
+label = ""
 bind_host = "0.0.0.0"
 udp_port = 23191
 tcp_port = 23192
-# Set public_address when using port-forwarding or a tunnel (e.g. "example.playit.gg:23191").
-public_address = ""
+# Optional public endpoints for port-forwarding or tunnels (e.g. "example.ply.gg:12345").
+# Leave empty to let kr-hub use the caller IP with udp_port / tcp_port.
+public_udp = ""
+public_tcp = ""
 max_rooms = 64
 max_players_per_room = 8
 
@@ -28,9 +30,10 @@ worker_threads = 2
 
 [hub]
 enabled = false
-endpoint = ""
-heartbeat_interval_secs = 30
-auth_token = ""
+# Use "base" for the default hub (overridable via KR_HUB_BASE_URL),
+# or provide an explicit URL such as "http://127.0.0.1:3010".
+endpoint = "base"
+heartbeat_interval_secs = 15
 
 [logging]
 enabled = true
@@ -77,12 +80,15 @@ pub struct RelayConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
-    pub name: String,
-    pub region: String,
+    #[serde(default)]
+    pub label: String,
     pub bind_host: String,
     pub udp_port: u16,
     pub tcp_port: u16,
-    pub public_address: String,
+    #[serde(default)]
+    pub public_udp: String,
+    #[serde(default)]
+    pub public_tcp: String,
     pub max_rooms: usize,
     pub max_players_per_room: usize,
 }
@@ -105,7 +111,6 @@ pub struct HubConfig {
     pub enabled: bool,
     pub endpoint: String,
     pub heartbeat_interval_secs: u64,
-    pub auth_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,16 +142,6 @@ pub struct LogFieldOptions {
 
 impl RelayConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.server.name.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "server.name must not be empty".to_owned(),
-            ));
-        }
-        if self.server.region.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "server.region must not be empty".to_owned(),
-            ));
-        }
         if self.server.udp_port == 0 {
             return Err(ConfigError::Validation(
                 "server.udp_port must be in 1..=65535".to_owned(),
@@ -175,6 +170,11 @@ impl RelayConfig {
         if self.runtime.mode == RuntimeMode::MultiThread && self.runtime.worker_threads == 0 {
             return Err(ConfigError::Validation(
                 "runtime.worker_threads must be greater than 0 in multi_thread mode".to_owned(),
+            ));
+        }
+        if self.hub.enabled && self.hub.heartbeat_interval_secs == 0 {
+            return Err(ConfigError::Validation(
+                "hub.heartbeat_interval_secs must be greater than 0".to_owned(),
             ));
         }
         let level_lower = self.logging.level.trim().to_ascii_lowercase();
@@ -234,7 +234,7 @@ mod tests {
         let (cfg, created) = load_or_create(&path)?;
         assert!(created);
         assert!(path.exists());
-        assert_eq!(cfg.server.region, "global");
+        assert_eq!(cfg.hub.endpoint, "base");
         assert_eq!(cfg.runtime.mode, RuntimeMode::Async);
 
         let (_cfg2, created2) = load_or_create(&path)?;

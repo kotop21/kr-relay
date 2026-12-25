@@ -3,7 +3,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 
 use crate::config::{RelayConfig, RuntimeConfig, RuntimeMode};
-use crate::hub::{DisabledHubConnector, HubConnector, HubError};
+use crate::hub::{HttpHubConnector, HubConnector, HubError};
 use crate::net::{NetError, TcpTransport, UdpTransport};
 use crate::protocol::DefaultProtocolHandler;
 use crate::session::RoomManager;
@@ -35,47 +35,74 @@ pub fn build_tokio_runtime(config: &RuntimeConfig) -> Result<Runtime, RuntimeErr
 pub struct RelayApp {
     config: RelayConfig,
     rooms: RoomManager,
+    debug_packets: bool,
 }
 
 impl RelayApp {
     #[must_use]
-    pub fn new(config: RelayConfig) -> Self {
+    pub fn new(config: RelayConfig, debug_packets: bool) -> Self {
         let rooms = RoomManager::new(config.server.max_rooms, config.server.max_players_per_room);
-        Self { config, rooms }
+        Self {
+            config,
+            rooms,
+            debug_packets,
+        }
     }
 
     pub async fn run(&self, shutdown_rx: watch::Receiver<bool>) -> Result<(), RuntimeError> {
-        let udp =
-            UdpTransport::bind(&self.config.server.bind_host, self.config.server.udp_port).await?;
-        let tcp =
-            TcpTransport::bind(&self.config.server.bind_host, self.config.server.tcp_port).await?;
+        let udp = UdpTransport::bind(
+            &self.config.server.bind_host,
+            self.config.server.udp_port,
+            self.debug_packets,
+        )
+        .await?;
+        let tcp = TcpTransport::bind(
+            &self.config.server.bind_host,
+            self.config.server.tcp_port,
+            self.debug_packets,
+        )
+        .await?;
 
-        let public_addr = if self.config.server.public_address.trim().is_empty() {
-            "not configured (local/direct bind)".to_owned()
+        let label = if self.config.server.label.trim().is_empty() {
+            "(none)"
         } else {
-            self.config.server.public_address.clone()
+            self.config.server.label.trim()
         };
 
         tracing::info!(
-            name = %self.config.server.name,
-            region = %self.config.server.region,
+            label = %label,
             udp = %udp.local_addr(),
             tcp = %tcp.local_addr(),
-            public = %public_addr,
+            public_udp = %self.config.server.public_udp,
+            public_tcp = %self.config.server.public_tcp,
             max_rooms = self.config.server.max_rooms,
             runtime = ?self.config.runtime.mode,
+            debug_packets = self.debug_packets,
             "kr-relay listening"
         );
 
-        let hub = DisabledHubConnector;
-        hub.start(&self.config.hub).await?;
-
-        let _active_rooms = self.rooms.active_count().await;
         let handler = DefaultProtocolHandler;
+        let hub = HttpHubConnector;
+        let udp_rx = shutdown_rx.clone();
+        let tcp_rx = shutdown_rx.clone();
 
         tokio::try_join!(
-            udp.run(&handler, shutdown_rx.clone()),
-            tcp.run(handler.clone(), shutdown_rx),
+            async { udp.run(&handler, udp_rx).await.map_err(RuntimeError::from) },
+            async {
+                tcp.run(handler.clone(), tcp_rx)
+                    .await
+                    .map_err(RuntimeError::from)
+            },
+            async {
+                hub.run(
+                    &self.config.hub,
+                    &self.config.server,
+                    &self.rooms,
+                    shutdown_rx,
+                )
+                .await
+                .map_err(RuntimeError::from)
+            },
         )?;
 
         tracing::info!("kr-relay stopped cleanly");

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use kr_relay::config::{DEFAULT_CONFIG_PATH, load_or_create};
@@ -6,8 +6,37 @@ use kr_relay::logging::init_logger;
 use kr_relay::runtime::{RelayApp, build_tokio_runtime};
 use tokio::sync::watch;
 
+struct CliArgs {
+    config_path: PathBuf,
+    debug_packets: bool,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let mut config_path = PathBuf::from(DEFAULT_CONFIG_PATH);
+    let mut debug_packets = false;
+    let mut iter = std::env::args().skip(1);
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--debug-packets" => debug_packets = true,
+            "--config" => {
+                if let Some(next) = iter.next() {
+                    config_path = PathBuf::from(next);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    CliArgs {
+        config_path,
+        debug_packets,
+    }
+}
+
 fn main() -> ExitCode {
-    let config_path = Path::new(DEFAULT_CONFIG_PATH);
+    let cli = parse_cli_args();
+    let config_path: &Path = &cli.config_path;
     let (config, created) = match load_or_create(config_path) {
         Ok(res) => res,
         Err(err) => {
@@ -28,7 +57,7 @@ fn main() -> ExitCode {
 
     if created {
         tracing::info!(
-            path = DEFAULT_CONFIG_PATH,
+            path = %config_path.display(),
             "Created default configuration file"
         );
     }
@@ -42,7 +71,7 @@ fn main() -> ExitCode {
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let app = RelayApp::new(config);
+    let app = RelayApp::new(config, cli.debug_packets);
 
     let result = rt.block_on(async move {
         let sig_tx = shutdown_tx.clone();
