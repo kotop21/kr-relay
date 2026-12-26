@@ -3,17 +3,40 @@ use std::future::Future;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::session::LobbyStatus;
 
 pub const PROBE_REQUEST_MAGIC: &[u8; 4] = b"KRPR";
 pub const PROBE_RESPONSE_MAGIC: &[u8; 4] = b"KRPO";
 pub const PROBE_PACKET_LEN: usize = 16;
+
+pub const FRAME_MAGIC: &[u8; 4] = b"KRR1";
+pub const FRAME_HEADER_LEN: usize = 8;
+
+pub const MSG_CREATE_LOBBY: u8 = 0x01;
+pub const MSG_LOBBY_CREATED: u8 = 0x02;
+pub const MSG_JOIN_LOBBY: u8 = 0x03;
+pub const MSG_LOBBY_JOINED: u8 = 0x04;
+pub const MSG_ERROR: u8 = 0x05;
+pub const MSG_LEAVE_LOBBY: u8 = 0x06;
+pub const MSG_TUNNEL_DATA: u8 = 0x07;
+pub const MSG_KEEPALIVE: u8 = 0x08;
+pub const MSG_UPDATE_STATUS: u8 = 0x09;
+
 const HEX_PREVIEW_BYTES: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
     #[error("received empty packet")]
     EmptyPacket,
+    #[error("invalid frame magic")]
+    InvalidMagic,
+    #[error("frame payload size {size} exceeds limit {limit}")]
+    FrameTooLarge { size: usize, limit: usize },
+    #[error("frame payload exceeds u16 maximum ({0})")]
+    FrameOverflow(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +51,73 @@ pub struct DecodedPacket {
     pub payload: Bytes,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateLobbyReq {
+    pub host_name: String,
+    pub content_hash: String,
+    #[serde(default)]
+    pub max_players: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbyCreatedResp {
+    pub room_id: u64,
+    pub peer_id: u16,
+    pub session_token: u64,
+    pub max_players: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinLobbyReq {
+    pub room_id: u64,
+    pub player_name: String,
+    pub content_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbyJoinedResp {
+    pub room_id: u64,
+    pub peer_id: u16,
+    pub session_token: u64,
+    pub host_name: String,
+    pub player_count: usize,
+    pub max_players: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorResp {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaveLobbyReq {
+    pub room_id: u64,
+    pub session_token: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeepaliveReq {
+    pub room_id: u64,
+    pub session_token: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatusReq {
+    pub room_id: u64,
+    pub session_token: u64,
+    pub status: LobbyStatus,
+    pub player_count: Option<usize>,
+}
+
 pub fn decode_packet(raw: Bytes) -> Result<DecodedPacket, ProtocolError> {
     if raw.is_empty() {
         return Err(ProtocolError::EmptyPacket);
@@ -38,6 +128,37 @@ pub fn decode_packet(raw: Bytes) -> Result<DecodedPacket, ProtocolError> {
         PacketKind::Unknown
     };
     Ok(DecodedPacket { kind, payload: raw })
+}
+
+pub fn encode_frame(msg_type: u8, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    let len_u16 =
+        u16::try_from(payload.len()).map_err(|_| ProtocolError::FrameOverflow(payload.len()))?;
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(FRAME_MAGIC);
+    out.push(msg_type);
+    out.push(0);
+    out.extend_from_slice(&len_u16.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+pub fn decode_frame_header(
+    hdr: &[u8; FRAME_HEADER_LEN],
+    max_packet_bytes: usize,
+) -> Result<(u8, u8, usize), ProtocolError> {
+    if &hdr[..4] != FRAME_MAGIC {
+        return Err(ProtocolError::InvalidMagic);
+    }
+    let msg_type = hdr[4];
+    let flags = hdr[5];
+    let len = usize::from(u16::from_be_bytes([hdr[6], hdr[7]]));
+    if len > max_packet_bytes {
+        return Err(ProtocolError::FrameTooLarge {
+            size: len,
+            limit: max_packet_bytes,
+        });
+    }
+    Ok((msg_type, flags, len))
 }
 
 #[must_use]
@@ -129,6 +250,19 @@ mod tests {
             assert_eq!(&bytes[..4], PROBE_RESPONSE_MAGIC);
             assert_eq!(&bytes[4..], &req[4..]);
         }
+    }
+
+    #[test]
+    fn roundtrips_krr1_frame_header() -> Result<(), ProtocolError> {
+        let frame = encode_frame(MSG_CREATE_LOBBY, b"{}")?;
+        let mut hdr = [0_u8; FRAME_HEADER_LEN];
+        hdr.copy_from_slice(&frame[..FRAME_HEADER_LEN]);
+        let (msg_type, flags, len) = decode_frame_header(&hdr, 512)?;
+        assert_eq!(msg_type, MSG_CREATE_LOBBY);
+        assert_eq!(flags, 0);
+        assert_eq!(len, 2);
+        assert!(decode_frame_header(&hdr, 1).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,9 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::config::{RelayConfig, RuntimeConfig, RuntimeMode};
 use crate::hub::{HttpHubConnector, HubConnector, HubError};
@@ -53,12 +56,14 @@ impl RelayApp {
         let udp = UdpTransport::bind(
             &self.config.server.bind_host,
             self.config.server.udp_port,
+            self.config.limits.clone(),
             self.debug_packets,
         )
         .await?;
         let tcp = TcpTransport::bind(
             &self.config.server.bind_host,
             self.config.server.tcp_port,
+            self.config.limits.clone(),
             self.debug_packets,
         )
         .await?;
@@ -76,6 +81,7 @@ impl RelayApp {
             public_udp = %self.config.server.public_udp,
             public_tcp = %self.config.server.public_tcp,
             max_rooms = self.config.server.max_rooms,
+            max_packet_bytes = self.config.limits.max_packet_bytes,
             runtime = ?self.config.runtime.mode,
             debug_packets = self.debug_packets,
             "kr-relay listening"
@@ -83,13 +89,19 @@ impl RelayApp {
 
         let handler = DefaultProtocolHandler;
         let hub = HttpHubConnector;
+        let hub_notify = Arc::new(Notify::new());
+        let tcp_notify = Arc::clone(&hub_notify);
         let udp_rx = shutdown_rx.clone();
         let tcp_rx = shutdown_rx.clone();
+        let prune_rx = shutdown_rx.clone();
+        let prune_rooms = self.rooms.clone();
+        let prune_notify = Arc::clone(&hub_notify);
+        let idle_timeout = Duration::from_secs(self.config.limits.idle_timeout_secs);
 
         tokio::try_join!(
             async { udp.run(&handler, udp_rx).await.map_err(RuntimeError::from) },
             async {
-                tcp.run(handler.clone(), tcp_rx)
+                tcp.run(self.rooms.clone(), tcp_notify, tcp_rx)
                     .await
                     .map_err(RuntimeError::from)
             },
@@ -98,10 +110,31 @@ impl RelayApp {
                     &self.config.hub,
                     &self.config.server,
                     &self.rooms,
+                    hub_notify,
                     shutdown_rx,
                 )
                 .await
                 .map_err(RuntimeError::from)
+            },
+            async move {
+                let mut rx = prune_rx;
+                let mut interval = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                return Ok::<(), RuntimeError>(());
+                            }
+                        }
+                        _ = interval.tick() => {
+                            let removed = prune_rooms.prune_idle(idle_timeout).await;
+                            if removed > 0 {
+                                tracing::info!(removed, "Pruned idle relay room(s)");
+                                prune_notify.notify_one();
+                            }
+                        }
+                    }
+                }
             },
         )?;
 

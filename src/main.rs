@@ -37,7 +37,7 @@ fn parse_cli_args() -> CliArgs {
 fn main() -> ExitCode {
     let cli = parse_cli_args();
     let config_path: &Path = &cli.config_path;
-    let (config, created) = match load_or_create(config_path) {
+    let (mut config, created) = match load_or_create(config_path) {
         Ok(res) => res,
         Err(err) => {
             let mut stderr = std::io::stderr().lock();
@@ -46,6 +46,8 @@ fn main() -> ExitCode {
         }
     };
 
+    let limit_warning = config.sanitize_limits();
+
     if let Err(err) = init_logger(&config.logging) {
         let mut stderr = std::io::stderr().lock();
         let _ = std::io::Write::write_fmt(
@@ -53,6 +55,10 @@ fn main() -> ExitCode {
             format_args!("kr-relay: failed to initialize logger: {err}\n"),
         );
         return ExitCode::FAILURE;
+    }
+
+    if let Some(warning) = limit_warning {
+        tracing::warn!("{warning}");
     }
 
     if created {

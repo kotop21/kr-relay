@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_CONFIG_PATH: &str = "kr-relay.toml";
+pub const MIN_SAFE_PACKET_BYTES: usize = 512;
 
 const DEFAULT_CONFIG_TEMPLATE: &str = r#"# kr-relay configuration file.
 # Automatically created on first launch. Edit and restart kr-relay to apply changes.
@@ -21,6 +22,14 @@ public_udp = ""
 public_tcp = ""
 max_rooms = 64
 max_players_per_room = 8
+
+[limits]
+# Setting max_packet_bytes below 512 will break gameplay packets and is clamped at startup.
+max_packet_bytes = 4096
+max_packets_per_sec = 600
+max_bytes_per_sec = 524288
+max_connections_per_ip = 8
+idle_timeout_secs = 30
 
 [runtime]
 # v1 runs in "async" (single-threaded Tokio runtime).
@@ -73,9 +82,33 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayConfig {
     pub server: ServerConfig,
+    #[serde(default)]
+    pub limits: LimitsConfig,
     pub runtime: RuntimeConfig,
     pub hub: HubConfig,
     pub logging: LoggingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub max_packet_bytes: usize,
+    pub max_packets_per_sec: u32,
+    pub max_bytes_per_sec: u64,
+    pub max_connections_per_ip: usize,
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_packet_bytes: 4096,
+            max_packets_per_sec: 600,
+            max_bytes_per_sec: 524_288,
+            max_connections_per_ip: 8,
+            idle_timeout_secs: 30,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +174,17 @@ pub struct LogFieldOptions {
 }
 
 impl RelayConfig {
+    pub fn sanitize_limits(&mut self) -> Option<String> {
+        if self.limits.max_packet_bytes < MIN_SAFE_PACKET_BYTES {
+            let old = self.limits.max_packet_bytes;
+            self.limits.max_packet_bytes = MIN_SAFE_PACKET_BYTES;
+            return Some(format!(
+                "limits.max_packet_bytes={old} is below safe minimum {MIN_SAFE_PACKET_BYTES}; clamped to {MIN_SAFE_PACKET_BYTES}"
+            ));
+        }
+        None
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.server.udp_port == 0 {
             return Err(ConfigError::Validation(
@@ -165,6 +209,26 @@ impl RelayConfig {
         if self.server.max_players_per_room == 0 {
             return Err(ConfigError::Validation(
                 "server.max_players_per_room must be greater than 0".to_owned(),
+            ));
+        }
+        if self.limits.max_packets_per_sec == 0 {
+            return Err(ConfigError::Validation(
+                "limits.max_packets_per_sec must be greater than 0".to_owned(),
+            ));
+        }
+        if self.limits.max_bytes_per_sec == 0 {
+            return Err(ConfigError::Validation(
+                "limits.max_bytes_per_sec must be greater than 0".to_owned(),
+            ));
+        }
+        if self.limits.max_connections_per_ip == 0 {
+            return Err(ConfigError::Validation(
+                "limits.max_connections_per_ip must be greater than 0".to_owned(),
+            ));
+        }
+        if self.limits.idle_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "limits.idle_timeout_secs must be greater than 0".to_owned(),
             ));
         }
         if self.runtime.mode == RuntimeMode::MultiThread && self.runtime.worker_threads == 0 {
@@ -258,6 +322,19 @@ mod tests {
         cfg.server.tcp_port = 23192;
         cfg.logging.level = "verbose".to_owned();
         assert!(cfg.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn clamps_unsafe_max_packet_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kr-relay.toml");
+        let (mut cfg, _) = load_or_create(&path)?;
+
+        cfg.limits.max_packet_bytes = 64;
+        let warning = cfg.sanitize_limits();
+        assert!(warning.is_some());
+        assert_eq!(cfg.limits.max_packet_bytes, MIN_SAFE_PACKET_BYTES);
         Ok(())
     }
 }

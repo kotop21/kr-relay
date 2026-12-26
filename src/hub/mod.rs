@@ -1,9 +1,10 @@
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::config::{HubConfig, ServerConfig};
 use crate::session::{LobbyStatus, RoomManager};
@@ -46,6 +47,7 @@ pub struct RegisterResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HeartbeatLobby {
+    room_id: u64,
     host_name: String,
     status: LobbyStatus,
     player_count: usize,
@@ -89,6 +91,7 @@ pub trait HubConnector: Send + Sync {
         hub_cfg: &HubConfig,
         server_cfg: &ServerConfig,
         rooms: &RoomManager,
+        notify: Arc<Notify>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> impl Future<Output = Result<(), HubError>> + Send;
 }
@@ -137,6 +140,7 @@ impl HttpHubConnector {
         let lobbies = snapshot
             .into_iter()
             .map(|r| HeartbeatLobby {
+                room_id: r.id.0,
                 host_name: r.host_name,
                 status: r.status,
                 player_count: r.player_count,
@@ -180,6 +184,7 @@ impl HubConnector for HttpHubConnector {
         hub_cfg: &HubConfig,
         server_cfg: &ServerConfig,
         rooms: &RoomManager,
+        notify: Arc<Notify>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), HubError> {
         if !hub_cfg.enabled {
@@ -222,6 +227,13 @@ impl HubConnector for HttpHubConnector {
                             tracing::info!(relay_id = %reg.relay_id, "Unregistered from kr-hub");
                         }
                         return Ok(());
+                    }
+                }
+                () = notify.notified() => {
+                    if let Some(reg) = active_reg.as_ref()
+                        && let Err(err) = Self::heartbeat(&client, &endpoint, reg, rooms).await
+                    {
+                        tracing::warn!(error = %err, "kr-hub immediate heartbeat failed");
                     }
                 }
                 _ = interval.tick() => {
