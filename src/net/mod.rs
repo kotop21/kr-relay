@@ -522,10 +522,9 @@ async fn handle_create_lobby(
         Ok((info, token)) => {
             *active_session = Some((info.id, token));
             tracing::info!(
-                "[LOBBY] Created room #{} by '{}' (max={})",
+                "[LOBBY] Created room #{} by '{}'",
                 info.id.0,
-                info.host_name,
-                info.max_players
+                info.host_name
             );
             send_json_frame(
                 ctx.tx,
@@ -566,13 +565,12 @@ async fn handle_join_lobby(
         Ok(res) => {
             *active_session = Some((res.info.id, res.session_token));
             tracing::info!(
-                "[LOBBY] '{}' (peer #{}) joined room #{} ('{}', {}/{})",
+                "[LOBBY] '{}' (peer #{}) joined room #{} ('{}', players={})",
                 req.player_name,
                 res.peer_id,
                 res.info.id.0,
                 res.info.host_name,
-                res.info.player_count,
-                res.info.max_players
+                res.info.player_count
             );
             send_json_frame(
                 ctx.tx,
