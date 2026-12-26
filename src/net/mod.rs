@@ -27,6 +27,7 @@ const UDP_BUFFER_SIZE: usize = 65_535;
 const PEER_QUEUE_CAP: usize = 128;
 const FASTXFER_MAX_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 const FASTXFER_MAX_PACKETS_PER_SEC: u32 = 2048;
+const CREATE_LOBBY_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -229,6 +230,8 @@ impl TcpTransport {
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), NetError> {
         let ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let create_cooldowns: Arc<Mutex<HashMap<IpAddr, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let limits = self.limits.clone();
         let debug_packets = self.debug_packets;
 
@@ -257,6 +260,7 @@ impl TcpTransport {
                     let conn_rooms = rooms.clone();
                     let conn_notify = Arc::clone(&hub_notify);
                     let conn_counts = Arc::clone(&ip_counts);
+                    let conn_cooldowns = Arc::clone(&create_cooldowns);
                     let conn_limits = limits.clone();
                     tokio::spawn(async move {
                         handle_tcp_client(
@@ -264,6 +268,7 @@ impl TcpTransport {
                             peer,
                             conn_rooms,
                             conn_notify,
+                            conn_cooldowns,
                             conn_limits,
                             debug_packets,
                         )
@@ -321,6 +326,7 @@ struct ClientCtx<'a> {
     peer: SocketAddr,
     rooms: &'a RoomManager,
     hub_notify: &'a Arc<Notify>,
+    create_cooldowns: &'a Arc<Mutex<HashMap<IpAddr, Instant>>>,
     tx: &'a mpsc::Sender<Vec<u8>>,
     disconnect_tx: &'a watch::Sender<bool>,
     debug_packets: bool,
@@ -381,6 +387,7 @@ async fn handle_tcp_client(
     peer: SocketAddr,
     rooms: RoomManager,
     hub_notify: Arc<Notify>,
+    create_cooldowns: Arc<Mutex<HashMap<IpAddr, Instant>>>,
     limits: LimitsConfig,
     debug_packets: bool,
 ) {
@@ -404,6 +411,7 @@ async fn handle_tcp_client(
         peer,
         rooms: &rooms,
         hub_notify: &hub_notify,
+        create_cooldowns: &create_cooldowns,
         tx: &tx,
         disconnect_tx: &disconnect_tx,
         debug_packets,
@@ -504,6 +512,24 @@ async fn handle_create_lobby(
     if host_name.is_empty() {
         send_error(ctx.tx, "BAD_REQUEST", "hostName is required");
         return;
+    }
+    {
+        let mut cooldowns = ctx.create_cooldowns.lock().await;
+        let now = Instant::now();
+        if let Some(last) = cooldowns.get(&ctx.peer.ip())
+            && now.duration_since(*last) < CREATE_LOBBY_COOLDOWN
+        {
+            drop(cooldowns);
+            tracing::warn!("Rate-limited create lobby from {}", ctx.peer.ip());
+            send_error(
+                ctx.tx,
+                "RATE_LIMITED",
+                "Please wait before creating another lobby",
+            );
+            return;
+        }
+        cooldowns.insert(ctx.peer.ip(), now);
+        drop(cooldowns);
     }
     match ctx
         .rooms
