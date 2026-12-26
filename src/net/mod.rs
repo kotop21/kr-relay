@@ -391,6 +391,9 @@ async fn handle_tcp_client(
     limits: LimitsConfig,
     debug_packets: bool,
 ) {
+    if let Err(err) = stream.set_nodelay(true) {
+        tracing::debug!("Failed to enable TCP_NODELAY for {peer}: {err}");
+    }
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE_CAP);
     let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
