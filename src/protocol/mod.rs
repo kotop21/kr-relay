@@ -12,6 +12,48 @@ pub const PROBE_REQUEST_MAGIC: &[u8; 4] = b"KRPR";
 pub const PROBE_RESPONSE_MAGIC: &[u8; 4] = b"KRPO";
 pub const PROBE_PACKET_LEN: usize = 16;
 
+pub const UDP_RELAY_MAGIC: &[u8; 4] = b"KRRU";
+pub const UDP_RELAY_HEADER_LEN: usize = 22;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpRelayPacket<'a> {
+    pub room_id: u64,
+    pub session_token: u64,
+    pub peer_id: u16,
+    pub payload: &'a [u8],
+}
+
+#[must_use]
+pub fn decode_udp_relay(buf: &[u8]) -> Option<UdpRelayPacket<'_>> {
+    if buf.len() < UDP_RELAY_HEADER_LEN || &buf[..4] != UDP_RELAY_MAGIC {
+        return None;
+    }
+    let room_id = u64::from_be_bytes([
+        buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+    ]);
+    let session_token = u64::from_be_bytes([
+        buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+    ]);
+    let peer_id = u16::from_be_bytes([buf[20], buf[21]]);
+    Some(UdpRelayPacket {
+        room_id,
+        session_token,
+        peer_id,
+        payload: &buf[UDP_RELAY_HEADER_LEN..],
+    })
+}
+
+#[must_use]
+pub fn encode_udp_relay(room_id: u64, src_peer_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(UDP_RELAY_HEADER_LEN + payload.len());
+    out.extend_from_slice(UDP_RELAY_MAGIC);
+    out.extend_from_slice(&room_id.to_be_bytes());
+    out.extend_from_slice(&0_u64.to_be_bytes());
+    out.extend_from_slice(&src_peer_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
 pub const FRAME_MAGIC: &[u8; 4] = b"KRR1";
 pub const FRAME_HEADER_LEN: usize = 8;
 
@@ -297,5 +339,20 @@ mod tests {
     #[test]
     fn formats_hex_preview_safely() {
         assert_eq!(format_hex_preview(&[0x0a, 0xff]), "0a ff");
+    }
+
+    #[test]
+    fn roundtrips_krru_udp_header() {
+        let out = encode_udp_relay(42, 3, b"hello");
+        assert_eq!(out.len(), UDP_RELAY_HEADER_LEN + 5);
+        let decoded = decode_udp_relay(&out);
+        assert!(decoded.is_some());
+        if let Some(pkt) = decoded {
+            assert_eq!(pkt.room_id, 42);
+            assert_eq!(pkt.session_token, 0);
+            assert_eq!(pkt.peer_id, 3);
+            assert_eq!(pkt.payload, b"hello");
+        }
+        assert!(decode_udp_relay(b"NOPE").is_none());
     }
 }

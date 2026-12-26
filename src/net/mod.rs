@@ -17,7 +17,7 @@ use crate::protocol::{
     MSG_LEAVE_LOBBY, MSG_LOBBY_CREATED, MSG_LOBBY_JOINED, MSG_PEER_JOINED, MSG_PEER_LEFT,
     MSG_TUNNEL_DATA, MSG_UPDATE_STATUS, PROBE_PACKET_LEN, PROBE_REQUEST_MAGIC, PeerJoinedEvent,
     PeerLeftEvent, ProtocolHandler, UpdateStatusReq, build_probe_response, decode_frame_header,
-    format_hex_preview,
+    decode_udp_relay, encode_udp_relay, format_hex_preview,
 };
 use crate::session::{CreateRoomParams, JoinRoomParams, PeerId, RoomId, RoomManager, SessionError};
 
@@ -112,6 +112,7 @@ impl UdpTransport {
     pub async fn run<H: ProtocolHandler>(
         &self,
         handler: &H,
+        rooms: RoomManager,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), NetError> {
         let mut buf = vec![0_u8; UDP_BUFFER_SIZE];
@@ -143,6 +144,34 @@ impl UdpTransport {
                             tracing::warn!(%peer, error = %err, "Failed to send UDP probe reply");
                         } else if self.debug_packets {
                             tracing::info!("[UDP OUT] peer={peer} len={} hex={}", reply.len(), format_hex_preview(&reply));
+                        }
+                        continue;
+                    }
+                    if let Some(pkt) = decode_udp_relay(slice) {
+                        if let Ok((src_peer_id, targets)) = rooms
+                            .route_udp_packet(
+                                RoomId(pkt.room_id),
+                                pkt.session_token,
+                                pkt.peer_id,
+                                peer,
+                                !pkt.payload.is_empty(),
+                            )
+                            .await
+                            && !targets.is_empty()
+                        {
+                            let out = encode_udp_relay(pkt.room_id, src_peer_id, pkt.payload);
+                            for dst in &targets {
+                                let _ = self.socket.send_to(&out, *dst).await;
+                            }
+                            if self.debug_packets {
+                                tracing::info!(
+                                    "[UDP RELAY] room={} src={src_peer_id} dest={} targets={} len={}",
+                                    pkt.room_id,
+                                    pkt.peer_id,
+                                    targets.len(),
+                                    pkt.payload.len()
+                                );
+                            }
                         }
                         continue;
                     }

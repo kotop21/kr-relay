@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,7 @@ struct PeerEntry {
     session_token: u64,
     is_host: bool,
     peer_ip: Option<IpAddr>,
+    udp_addr: Option<SocketAddr>,
     tx: Option<mpsc::Sender<Vec<u8>>>,
     disconnect_tx: Option<watch::Sender<bool>>,
 }
@@ -200,6 +201,7 @@ impl RoomManager {
                     session_token: token,
                     is_host: true,
                     peer_ip: host_ip_parsed,
+                    udp_addr: None,
                     tx: params.tx,
                     disconnect_tx: params.disconnect_tx,
                 }],
@@ -246,6 +248,7 @@ impl RoomManager {
             session_token: next_token,
             is_host: false,
             peer_ip: params.peer_ip,
+            udp_addr: None,
             tx: params.tx,
             disconnect_tx: params.disconnect_tx,
         });
@@ -462,6 +465,46 @@ impl RoomManager {
         Ok(sent)
     }
 
+    pub async fn route_udp_packet(
+        &self,
+        room_id: RoomId,
+        session_token: u64,
+        dest_peer_id: u16,
+        sender_addr: SocketAddr,
+        has_payload: bool,
+    ) -> Result<(u16, Vec<SocketAddr>), SessionError> {
+        let mut store = self.inner.write().await;
+        let Some(rec) = store.rooms.get_mut(&room_id) else {
+            drop(store);
+            return Err(SessionError::RoomNotFound(room_id.0));
+        };
+        let Some(sender_idx) = rec
+            .peers
+            .iter()
+            .position(|p| p.session_token == session_token)
+        else {
+            drop(store);
+            return Err(SessionError::InvalidToken);
+        };
+        let src_peer_id = rec.peers[sender_idx].peer_id;
+        rec.peers[sender_idx].udp_addr = Some(sender_addr);
+        rec.last_seen = Instant::now();
+        if !has_payload {
+            drop(store);
+            return Ok((src_peer_id, Vec::new()));
+        }
+        let targets = rec
+            .peers
+            .iter()
+            .filter(|p| {
+                p.peer_id != src_peer_id && (dest_peer_id == 0 || p.peer_id == dest_peer_id)
+            })
+            .filter_map(|p| p.udp_addr)
+            .collect();
+        drop(store);
+        Ok((src_peer_id, targets))
+    }
+
     pub async fn prune_idle(&self, timeout: Duration) -> usize {
         let mut store = self.inner.write().await;
         let now = Instant::now();
@@ -648,6 +691,44 @@ mod tests {
         assert_eq!(sent, 1);
         let frame = peer_rx.try_recv().ok();
         assert!(frame.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routes_udp_packets_between_peers() -> Result<(), SessionError> {
+        let mgr = RoomManager::new(4, 4);
+        let (room, host_tok) = mgr
+            .create_room_with_hash(CreateRoomParams {
+                host_name: "host".to_owned(),
+                host_ip: "127.0.0.1".to_owned(),
+                content_hash: "h".to_owned(),
+                max_players: None,
+                host: PeerId(1),
+                is_private: false,
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await?;
+        let joined = mgr
+            .join_room(JoinRoomParams {
+                room_id: room.id,
+                content_hash: "h".to_owned(),
+                peer_ip: None,
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await?;
+        let host_addr = SocketAddr::from(([127, 0, 0, 1], 40001));
+        let peer_addr = SocketAddr::from(([127, 0, 0, 1], 40002));
+        let (_, empty) = mgr
+            .route_udp_packet(room.id, host_tok, 0, host_addr, false)
+            .await?;
+        assert_eq!(empty, [] as [SocketAddr; 0]);
+        let (src, targets) = mgr
+            .route_udp_packet(room.id, joined.session_token, 1, peer_addr, true)
+            .await?;
+        assert_eq!(src, 2);
+        assert_eq!(targets, vec![host_addr]);
         Ok(())
     }
 }

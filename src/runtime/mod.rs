@@ -99,7 +99,11 @@ impl RelayApp {
         let idle_timeout = Duration::from_secs(self.config.limits.idle_timeout_secs);
 
         tokio::try_join!(
-            async { udp.run(&handler, udp_rx).await.map_err(RuntimeError::from) },
+            async {
+                udp.run(&handler, self.rooms.clone(), udp_rx)
+                    .await
+                    .map_err(RuntimeError::from)
+            },
             async {
                 tcp.run(self.rooms.clone(), tcp_notify, tcp_rx)
                     .await
