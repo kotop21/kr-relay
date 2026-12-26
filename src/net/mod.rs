@@ -11,16 +11,17 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use crate::config::LimitsConfig;
 use crate::protocol::{
-    CreateLobbyReq, ErrorResp, FRAME_HEADER_LEN, FRAME_MAGIC, JoinLobbyReq, KeepaliveReq,
-    LeaveLobbyReq, LobbyCreatedResp, LobbyJoinedResp, MSG_CREATE_LOBBY, MSG_ERROR, MSG_JOIN_LOBBY,
-    MSG_KEEPALIVE, MSG_LEAVE_LOBBY, MSG_LOBBY_CREATED, MSG_LOBBY_JOINED, MSG_TUNNEL_DATA,
-    MSG_UPDATE_STATUS, PROBE_PACKET_LEN, PROBE_REQUEST_MAGIC, ProtocolHandler, UpdateStatusReq,
-    build_probe_response, decode_frame_header, encode_frame, format_hex_preview,
+    BanPeerReq, CreateLobbyReq, ErrorResp, FRAME_HEADER_LEN, FRAME_MAGIC, JoinLobbyReq,
+    KeepaliveReq, LeaveLobbyReq, LobbyCreatedResp, LobbyJoinedResp, MSG_BAN_PEER, MSG_CREATE_LOBBY,
+    MSG_ERROR, MSG_JOIN_LOBBY, MSG_KEEPALIVE, MSG_LEAVE_LOBBY, MSG_LOBBY_CREATED, MSG_LOBBY_JOINED,
+    MSG_PEER_JOINED, MSG_PEER_LEFT, MSG_TUNNEL_DATA, MSG_UPDATE_STATUS, PROBE_PACKET_LEN,
+    PROBE_REQUEST_MAGIC, PeerJoinedEvent, PeerLeftEvent, ProtocolHandler, UpdateStatusReq,
+    build_probe_response, decode_frame_header, format_hex_preview,
 };
-use crate::session::{CreateRoomParams, PeerId, RoomId, RoomManager, SessionError};
+use crate::session::{CreateRoomParams, JoinRoomParams, PeerId, RoomId, RoomManager, SessionError};
 
 const UDP_BUFFER_SIZE: usize = 65_535;
-const PEER_QUEUE_CAP: usize = 64;
+const PEER_QUEUE_CAP: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -132,27 +133,13 @@ impl UdpTransport {
                     }
                     let slice = &buf[..len];
                     if self.debug_packets {
-                        tracing::info!(
-                            transport = "UDP",
-                            dir = "IN",
-                            %peer,
-                            len,
-                            hex = %format_hex_preview(slice),
-                            "packet"
-                        );
+                        tracing::info!("[UDP IN] peer={peer} len={len} hex={}", format_hex_preview(slice));
                     }
                     if let Some(reply) = build_probe_response(slice) {
                         if let Err(err) = self.socket.send_to(&reply, peer).await {
                             tracing::warn!(%peer, error = %err, "Failed to send UDP probe reply");
                         } else if self.debug_packets {
-                            tracing::info!(
-                                transport = "UDP",
-                                dir = "OUT",
-                                %peer,
-                                len = reply.len(),
-                                hex = %format_hex_preview(&reply),
-                                "probe reply"
-                            );
+                            tracing::info!("[UDP OUT] peer={peer} len={} hex={}", reply.len(), format_hex_preview(&reply));
                         }
                         continue;
                     }
@@ -230,6 +217,7 @@ impl TcpTransport {
                             continue;
                         }
                         counts.insert(ip, current + 1);
+                        drop(counts);
                     }
 
                     let conn_rooms = rooms.clone();
@@ -264,7 +252,7 @@ impl TcpTransport {
 
 fn send_json_frame(tx: &mpsc::Sender<Vec<u8>>, msg_type: u8, value: &impl serde::Serialize) {
     if let Ok(payload) = serde_json::to_vec(value)
-        && let Ok(frame) = encode_frame(msg_type, &payload)
+        && let Ok(frame) = crate::protocol::encode_frame(msg_type, &payload)
     {
         let _ = tx.try_send(frame);
     }
@@ -288,7 +276,42 @@ const fn session_err_code(err: &SessionError) -> &'static str {
         SessionError::RoomNotOpen(_) => "ROOM_NOT_OPEN",
         SessionError::RoomFull(_) => "ROOM_FULL",
         SessionError::ContentHashMismatch => "CONTENT_HASH_MISMATCH",
+        SessionError::BannedFromRoom => "BANNED_FROM_ROOM",
         SessionError::InvalidToken => "INVALID_TOKEN",
+        SessionError::CannotBanHost => "CANNOT_BAN_HOST",
+        SessionError::PeerNotFound(_) => "PEER_NOT_FOUND",
+    }
+}
+
+struct ClientCtx<'a> {
+    peer: SocketAddr,
+    rooms: &'a RoomManager,
+    hub_notify: &'a Arc<Notify>,
+    tx: &'a mpsc::Sender<Vec<u8>>,
+    disconnect_tx: &'a watch::Sender<bool>,
+    debug_packets: bool,
+}
+
+async fn cleanup_session(
+    rooms: &RoomManager,
+    hub_notify: &Arc<Notify>,
+    active_session: Option<(RoomId, u64)>,
+) {
+    if let Some((room_id, token)) = active_session
+        && let Some((_room_removed, peer_id, host_tx)) =
+            rooms.leave_or_disconnect(room_id, token).await
+    {
+        if let Some(htx) = host_tx {
+            send_json_frame(
+                &htx,
+                MSG_PEER_LEFT,
+                &PeerLeftEvent {
+                    room_id: room_id.0,
+                    peer_id,
+                },
+            );
+        }
+        hub_notify.notify_one();
     }
 }
 
@@ -302,6 +325,7 @@ async fn handle_tcp_client(
 ) {
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE_CAP);
+    let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
 
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
@@ -314,11 +338,30 @@ async fn handle_tcp_client(
     let mut active_session: Option<(RoomId, u64)> = None;
     let mut rate = RateWindow::new();
     let mut prefix = [0_u8; 4];
+    let ctx = ClientCtx {
+        peer,
+        rooms: &rooms,
+        hub_notify: &hub_notify,
+        tx: &tx,
+        disconnect_tx: &disconnect_tx,
+        debug_packets,
+    };
 
     loop {
-        if reader.read_exact(&mut prefix).await.is_err() {
-            break;
+        tokio::select! {
+            _ = disconnect_rx.changed() => {
+                if *disconnect_rx.borrow() {
+                    tracing::info!("[TCP] Disconnecting peer={peer} (banned/kicked)");
+                    break;
+                }
+            }
+            res = reader.read_exact(&mut prefix) => {
+                if res.is_err() {
+                    break;
+                }
+            }
         }
+
         if &prefix == PROBE_REQUEST_MAGIC {
             let mut rest = [0_u8; PROBE_PACKET_LEN - 4];
             if reader.read_exact(&mut rest).await.is_err() {
@@ -333,7 +376,7 @@ async fn handle_tcp_client(
             continue;
         }
         if &prefix != FRAME_MAGIC {
-            tracing::debug!(%peer, "Unknown TCP frame prefix; closing");
+            tracing::debug!("[TCP] Unknown frame prefix from peer={peer}; closing");
             break;
         }
 
@@ -357,7 +400,7 @@ async fn handle_tcp_client(
             limits.max_packets_per_sec,
             limits.max_bytes_per_sec,
         ) {
-            tracing::warn!(%peer, "TCP client exceeded rate limit; closing");
+            tracing::warn!("[TCP] peer={peer} exceeded rate limit; closing");
             break;
         }
 
@@ -368,70 +411,51 @@ async fn handle_tcp_client(
 
         if debug_packets {
             tracing::info!(
-                transport = "TCP",
-                dir = "IN",
-                %peer,
-                msg_type,
-                len = payload_len,
-                hex = %format_hex_preview(&payload),
-                "frame"
+                "[TCP IN] peer={peer} type=0x{msg_type:02x} len={payload_len} hex={}",
+                format_hex_preview(&payload)
             );
         }
 
-        dispatch_frame(
-            msg_type,
-            &payload,
-            peer,
-            &rooms,
-            &hub_notify,
-            &tx,
-            &mut active_session,
-        )
-        .await;
+        dispatch_frame(&ctx, msg_type, &payload, &mut active_session).await;
     }
 
-    if let Some((room_id, token)) = active_session
-        && rooms.leave_or_disconnect(room_id, token).await
-    {
-        hub_notify.notify_one();
-    }
+    cleanup_session(&rooms, &hub_notify, active_session).await;
     drop(tx);
     let _ = writer_task.await;
 }
 
 async fn handle_create_lobby(
+    ctx: &ClientCtx<'_>,
     payload: &[u8],
-    peer: SocketAddr,
-    rooms: &RoomManager,
-    hub_notify: &Arc<Notify>,
-    tx: &mpsc::Sender<Vec<u8>>,
     active_session: &mut Option<(RoomId, u64)>,
 ) {
     let Ok(req) = serde_json::from_slice::<CreateLobbyReq>(payload) else {
-        send_error(tx, "BAD_REQUEST", "Invalid create lobby payload");
+        send_error(ctx.tx, "BAD_REQUEST", "Invalid create lobby payload");
         return;
     };
     let host_name = req.host_name.trim().to_owned();
     if host_name.is_empty() {
-        send_error(tx, "BAD_REQUEST", "hostName is required");
+        send_error(ctx.tx, "BAD_REQUEST", "hostName is required");
         return;
     }
-    match rooms
+    match ctx
+        .rooms
         .create_room_with_hash(CreateRoomParams {
             host_name,
-            host_ip: peer.ip().to_string(),
+            host_ip: ctx.peer.ip().to_string(),
             content_hash: req.content_hash,
             max_players: req.max_players,
             host: PeerId(1),
             is_private: false,
-            tx: Some(tx.clone()),
+            tx: Some(ctx.tx.clone()),
+            disconnect_tx: Some(ctx.disconnect_tx.clone()),
         })
         .await
     {
         Ok((info, token)) => {
             *active_session = Some((info.id, token));
             send_json_frame(
-                tx,
+                ctx.tx,
                 MSG_LOBBY_CREATED,
                 &LobbyCreatedResp {
                     room_id: info.id.0,
@@ -440,85 +464,138 @@ async fn handle_create_lobby(
                     max_players: info.max_players,
                 },
             );
-            hub_notify.notify_one();
+            ctx.hub_notify.notify_one();
         }
-        Err(err) => send_error(tx, session_err_code(&err), err.to_string()),
+        Err(err) => send_error(ctx.tx, session_err_code(&err), err.to_string()),
     }
 }
 
 async fn handle_join_lobby(
+    ctx: &ClientCtx<'_>,
     payload: &[u8],
-    rooms: &RoomManager,
-    hub_notify: &Arc<Notify>,
-    tx: &mpsc::Sender<Vec<u8>>,
     active_session: &mut Option<(RoomId, u64)>,
 ) {
     let Ok(req) = serde_json::from_slice::<JoinLobbyReq>(payload) else {
-        send_error(tx, "BAD_REQUEST", "Invalid join lobby payload");
+        send_error(ctx.tx, "BAD_REQUEST", "Invalid join lobby payload");
         return;
     };
-    match rooms
-        .join_room(RoomId(req.room_id), &req.content_hash, Some(tx.clone()))
+    match ctx
+        .rooms
+        .join_room(JoinRoomParams {
+            room_id: RoomId(req.room_id),
+            content_hash: req.content_hash,
+            peer_ip: Some(ctx.peer.ip()),
+            tx: Some(ctx.tx.clone()),
+            disconnect_tx: Some(ctx.disconnect_tx.clone()),
+        })
         .await
     {
-        Ok((info, peer_id, token)) => {
-            *active_session = Some((info.id, token));
+        Ok(res) => {
+            *active_session = Some((res.info.id, res.session_token));
             send_json_frame(
-                tx,
+                ctx.tx,
                 MSG_LOBBY_JOINED,
                 &LobbyJoinedResp {
-                    room_id: info.id.0,
-                    peer_id,
-                    session_token: token,
-                    host_name: info.host_name,
-                    host_ip: info.host_ip,
-                    player_count: info.player_count,
-                    max_players: info.max_players,
+                    room_id: res.info.id.0,
+                    peer_id: res.peer_id,
+                    session_token: res.session_token,
+                    host_name: res.info.host_name,
+                    host_ip: res.info.host_ip,
+                    player_count: res.info.player_count,
+                    max_players: res.info.max_players,
                 },
             );
-            hub_notify.notify_one();
+            if let Some(htx) = res.host_tx {
+                send_json_frame(
+                    &htx,
+                    MSG_PEER_JOINED,
+                    &PeerJoinedEvent {
+                        room_id: res.info.id.0,
+                        peer_id: res.peer_id,
+                        player_name: req.player_name,
+                    },
+                );
+            }
+            ctx.hub_notify.notify_one();
         }
-        Err(err) => send_error(tx, session_err_code(&err), err.to_string()),
+        Err(err) => send_error(ctx.tx, session_err_code(&err), err.to_string()),
+    }
+}
+
+async fn handle_ban_peer(ctx: &ClientCtx<'_>, payload: &[u8]) {
+    let Ok(req) = serde_json::from_slice::<BanPeerReq>(payload) else {
+        send_error(ctx.tx, "BAD_REQUEST", "Invalid ban peer payload");
+        return;
+    };
+    match ctx
+        .rooms
+        .ban_peer(RoomId(req.room_id), req.session_token, req.target_peer_id)
+        .await
+    {
+        Ok(ip) => {
+            tracing::info!(
+                "[BAN] room={} target_peer={} ip={ip:?}",
+                req.room_id,
+                req.target_peer_id
+            );
+            send_json_frame(
+                ctx.tx,
+                MSG_PEER_LEFT,
+                &PeerLeftEvent {
+                    room_id: req.room_id,
+                    peer_id: req.target_peer_id,
+                },
+            );
+            ctx.hub_notify.notify_one();
+        }
+        Err(err) => send_error(ctx.tx, session_err_code(&err), err.to_string()),
     }
 }
 
 async fn dispatch_frame(
+    ctx: &ClientCtx<'_>,
     msg_type: u8,
     payload: &[u8],
-    peer: SocketAddr,
-    rooms: &RoomManager,
-    hub_notify: &Arc<Notify>,
-    tx: &mpsc::Sender<Vec<u8>>,
     active_session: &mut Option<(RoomId, u64)>,
 ) {
     match msg_type {
-        MSG_CREATE_LOBBY => {
-            handle_create_lobby(payload, peer, rooms, hub_notify, tx, active_session).await;
-        }
-        MSG_JOIN_LOBBY => {
-            handle_join_lobby(payload, rooms, hub_notify, tx, active_session).await;
-        }
+        MSG_CREATE_LOBBY => handle_create_lobby(ctx, payload, active_session).await,
+        MSG_JOIN_LOBBY => handle_join_lobby(ctx, payload, active_session).await,
         MSG_LEAVE_LOBBY => {
             if let Ok(req) = serde_json::from_slice::<LeaveLobbyReq>(payload)
-                && rooms
+                && let Some((_room_removed, peer_id, host_tx)) = ctx
+                    .rooms
                     .leave_or_disconnect(RoomId(req.room_id), req.session_token)
                     .await
             {
                 *active_session = None;
-                hub_notify.notify_one();
+                if let Some(htx) = host_tx {
+                    send_json_frame(
+                        &htx,
+                        MSG_PEER_LEFT,
+                        &PeerLeftEvent {
+                            room_id: req.room_id,
+                            peer_id,
+                        },
+                    );
+                }
+                ctx.hub_notify.notify_one();
             }
         }
         MSG_KEEPALIVE => {
             if let Ok(req) = serde_json::from_slice::<KeepaliveReq>(payload) {
-                rooms.touch(RoomId(req.room_id), req.session_token).await;
+                ctx.rooms
+                    .touch(RoomId(req.room_id), req.session_token)
+                    .await;
             }
         }
         MSG_UPDATE_STATUS => {
             let Ok(req) = serde_json::from_slice::<UpdateStatusReq>(payload) else {
-                send_error(tx, "BAD_REQUEST", "Invalid update status payload");
+                send_error(ctx.tx, "BAD_REQUEST", "Invalid update status payload");
                 return;
             };
-            match rooms
+            match ctx
+                .rooms
                 .update_status(
                     RoomId(req.room_id),
                     req.session_token,
@@ -527,24 +604,33 @@ async fn dispatch_frame(
                 )
                 .await
             {
-                Ok(()) => hub_notify.notify_one(),
-                Err(err) => send_error(tx, session_err_code(&err), err.to_string()),
+                Ok(()) => ctx.hub_notify.notify_one(),
+                Err(err) => send_error(ctx.tx, session_err_code(&err), err.to_string()),
             }
         }
+        MSG_BAN_PEER => handle_ban_peer(ctx, payload).await,
         MSG_TUNNEL_DATA => {
             if let Some((room_id, token)) = *active_session
                 && payload.len() >= 2
             {
                 let dest_peer_id = u16::from_be_bytes([payload[0], payload[1]]);
-                if let Ok(frame) = encode_frame(MSG_TUNNEL_DATA, payload) {
-                    let _ = rooms
-                        .relay_tunnel_data(room_id, token, dest_peer_id, frame)
-                        .await;
+                let body = &payload[2..];
+                if let Ok(sent) = ctx
+                    .rooms
+                    .relay_tunnel_data(room_id, token, dest_peer_id, body)
+                    .await
+                    && ctx.debug_packets
+                {
+                    tracing::info!(
+                        "[TCP OUT] room={} dest={dest_peer_id} sent={sent} len={}",
+                        room_id.0,
+                        body.len()
+                    );
                 }
             }
         }
         _ => send_error(
-            tx,
+            ctx.tx,
             "UNKNOWN_MSG",
             format!("Unknown message type {msg_type}"),
         ),

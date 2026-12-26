@@ -24,6 +24,9 @@ pub const MSG_LEAVE_LOBBY: u8 = 0x06;
 pub const MSG_TUNNEL_DATA: u8 = 0x07;
 pub const MSG_KEEPALIVE: u8 = 0x08;
 pub const MSG_UPDATE_STATUS: u8 = 0x09;
+pub const MSG_BAN_PEER: u8 = 0x0A;
+pub const MSG_PEER_JOINED: u8 = 0x0B;
+pub const MSG_PEER_LEFT: u8 = 0x0C;
 
 const HEX_PREVIEW_BYTES: usize = 32;
 
@@ -117,6 +120,29 @@ pub struct UpdateStatusReq {
     pub session_token: u64,
     pub status: LobbyStatus,
     pub player_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BanPeerReq {
+    pub room_id: u64,
+    pub session_token: u64,
+    pub target_peer_id: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerJoinedEvent {
+    pub room_id: u64,
+    pub peer_id: u16,
+    pub player_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerLeftEvent {
+    pub room_id: u64,
+    pub peer_id: u16,
 }
 
 pub fn decode_packet(raw: Bytes) -> Result<DecodedPacket, ProtocolError> {

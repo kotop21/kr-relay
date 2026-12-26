@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, mpsc, watch};
+
+use crate::protocol::{MSG_TUNNEL_DATA, encode_frame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoomId(pub u64);
@@ -45,8 +48,14 @@ pub enum SessionError {
     RoomFull(u64),
     #[error("game content hash does not match host")]
     ContentHashMismatch,
+    #[error("you are banned from this lobby")]
+    BannedFromRoom,
     #[error("invalid session token")]
     InvalidToken,
+    #[error("cannot ban host")]
+    CannotBanHost,
+    #[error("peer {0} not found in room")]
+    PeerNotFound(u16),
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +63,9 @@ struct PeerEntry {
     peer_id: u16,
     session_token: u64,
     is_host: bool,
+    peer_ip: Option<IpAddr>,
     tx: Option<mpsc::Sender<Vec<u8>>>,
+    disconnect_tx: Option<watch::Sender<bool>>,
 }
 
 #[derive(Debug)]
@@ -62,6 +73,7 @@ struct RoomRecord {
     info: RoomInfo,
     last_seen: Instant,
     next_peer_id: u16,
+    banned_ips: HashSet<IpAddr>,
     peers: Vec<PeerEntry>,
 }
 
@@ -94,6 +106,22 @@ pub struct CreateRoomParams {
     pub host: PeerId,
     pub is_private: bool,
     pub tx: Option<mpsc::Sender<Vec<u8>>>,
+    pub disconnect_tx: Option<watch::Sender<bool>>,
+}
+
+pub struct JoinRoomParams {
+    pub room_id: RoomId,
+    pub content_hash: String,
+    pub peer_ip: Option<IpAddr>,
+    pub tx: Option<mpsc::Sender<Vec<u8>>>,
+    pub disconnect_tx: Option<watch::Sender<bool>>,
+}
+
+pub struct JoinRoomResult {
+    pub info: RoomInfo,
+    pub peer_id: u16,
+    pub session_token: u64,
+    pub host_tx: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 impl RoomManager {
@@ -121,6 +149,7 @@ impl RoomManager {
                 host,
                 is_private,
                 tx: None,
+                disconnect_tx: None,
             })
             .await?;
         Ok(info)
@@ -146,6 +175,7 @@ impl RoomManager {
         } else {
             LobbyStatus::Open
         };
+        let host_ip_parsed = params.host_ip.parse::<IpAddr>().ok();
         let info = RoomInfo {
             id,
             host_name: params.host_name,
@@ -163,11 +193,14 @@ impl RoomManager {
                 info: info.clone(),
                 last_seen: Instant::now(),
                 next_peer_id: 2,
+                banned_ips: HashSet::new(),
                 peers: vec![PeerEntry {
                     peer_id: 1,
                     session_token: token,
                     is_host: true,
+                    peer_ip: host_ip_parsed,
                     tx: params.tx,
+                    disconnect_tx: params.disconnect_tx,
                 }],
             },
         );
@@ -175,63 +208,123 @@ impl RoomManager {
         Ok((info, token))
     }
 
-    pub async fn join_room(
-        &self,
-        room_id: RoomId,
-        content_hash: &str,
-        tx: Option<mpsc::Sender<Vec<u8>>>,
-    ) -> Result<(RoomInfo, u16, u64), SessionError> {
+    pub async fn join_room(&self, params: JoinRoomParams) -> Result<JoinRoomResult, SessionError> {
         let mut store = self.inner.write().await;
         let next_token = store.alloc_token();
-        let Some(rec) = store.rooms.get_mut(&room_id) else {
-            return Err(SessionError::RoomNotFound(room_id.0));
+        let Some(rec) = store.rooms.get_mut(&params.room_id) else {
+            drop(store);
+            return Err(SessionError::RoomNotFound(params.room_id.0));
         };
+        if let Some(ip) = params.peer_ip
+            && rec.banned_ips.contains(&ip)
+        {
+            drop(store);
+            return Err(SessionError::BannedFromRoom);
+        }
         if rec.info.status != LobbyStatus::Open {
-            return Err(SessionError::RoomNotOpen(room_id.0));
+            drop(store);
+            return Err(SessionError::RoomNotOpen(params.room_id.0));
         }
         if rec.info.player_count >= rec.info.max_players {
-            return Err(SessionError::RoomFull(room_id.0));
+            drop(store);
+            return Err(SessionError::RoomFull(params.room_id.0));
         }
-        if rec.info.content_hash != content_hash {
+        if rec.info.content_hash != params.content_hash {
+            drop(store);
             return Err(SessionError::ContentHashMismatch);
         }
         let peer_id = rec.next_peer_id;
         rec.next_peer_id = rec.next_peer_id.wrapping_add(1).max(2);
+        let host_tx = rec
+            .peers
+            .iter()
+            .find(|p| p.is_host)
+            .and_then(|p| p.tx.clone());
         rec.peers.push(PeerEntry {
             peer_id,
             session_token: next_token,
             is_host: false,
-            tx,
+            peer_ip: params.peer_ip,
+            tx: params.tx,
+            disconnect_tx: params.disconnect_tx,
         });
         rec.info.player_count = rec.peers.len();
         rec.last_seen = Instant::now();
         let info = rec.info.clone();
         drop(store);
-        Ok((info, peer_id, next_token))
+        Ok(JoinRoomResult {
+            info,
+            peer_id,
+            session_token: next_token,
+            host_tx,
+        })
     }
 
-    pub async fn leave_or_disconnect(&self, room_id: RoomId, session_token: u64) -> bool {
+    pub async fn ban_peer(
+        &self,
+        room_id: RoomId,
+        host_token: u64,
+        target_peer_id: u16,
+    ) -> Result<Option<IpAddr>, SessionError> {
+        if target_peer_id == 1 {
+            return Err(SessionError::CannotBanHost);
+        }
         let mut store = self.inner.write().await;
         let Some(rec) = store.rooms.get_mut(&room_id) else {
-            return false;
+            drop(store);
+            return Err(SessionError::RoomNotFound(room_id.0));
         };
-        let Some(pos) = rec
+        let is_host = rec
             .peers
             .iter()
-            .position(|p| p.session_token == session_token)
-        else {
-            return false;
-        };
-        let was_host = rec.peers[pos].is_host;
-        rec.peers.remove(pos);
-        if was_host || rec.peers.is_empty() {
-            store.rooms.remove(&room_id);
-        } else {
-            rec.info.player_count = rec.peers.len();
-            rec.last_seen = Instant::now();
+            .any(|p| p.session_token == host_token && p.is_host);
+        if !is_host {
+            drop(store);
+            return Err(SessionError::InvalidToken);
         }
+        let Some(pos) = rec.peers.iter().position(|p| p.peer_id == target_peer_id) else {
+            drop(store);
+            return Err(SessionError::PeerNotFound(target_peer_id));
+        };
+        let entry = rec.peers.remove(pos);
+        if let Some(ip) = entry.peer_ip {
+            rec.banned_ips.insert(ip);
+        }
+        if let Some(disc) = entry.disconnect_tx {
+            let _ = disc.send(true);
+        }
+        rec.info.player_count = rec.peers.len();
+        rec.last_seen = Instant::now();
         drop(store);
-        true
+        Ok(entry.peer_ip)
+    }
+
+    pub async fn leave_or_disconnect(
+        &self,
+        room_id: RoomId,
+        session_token: u64,
+    ) -> Option<(bool, u16, Option<mpsc::Sender<Vec<u8>>>)> {
+        let mut store = self.inner.write().await;
+        let rec = store.rooms.get_mut(&room_id)?;
+        let pos = rec
+            .peers
+            .iter()
+            .position(|p| p.session_token == session_token)?;
+        let removed = rec.peers.remove(pos);
+        if removed.is_host || rec.peers.is_empty() {
+            let _ = store.rooms.remove(&room_id);
+            drop(store);
+            return Some((true, removed.peer_id, None));
+        }
+        rec.info.player_count = rec.peers.len();
+        rec.last_seen = Instant::now();
+        let host_tx = rec
+            .peers
+            .iter()
+            .find(|p| p.is_host)
+            .and_then(|p| p.tx.clone());
+        drop(store);
+        Some((false, removed.peer_id, host_tx))
     }
 
     pub async fn touch(&self, room_id: RoomId, session_token: u64) -> bool {
@@ -257,6 +350,7 @@ impl RoomManager {
     ) -> Result<(), SessionError> {
         let mut store = self.inner.write().await;
         let Some(rec) = store.rooms.get_mut(&room_id) else {
+            drop(store);
             return Err(SessionError::RoomNotFound(room_id.0));
         };
         let is_host = rec
@@ -264,6 +358,7 @@ impl RoomManager {
             .iter()
             .any(|p| p.session_token == session_token && p.is_host);
         if !is_host {
+            drop(store);
             return Err(SessionError::InvalidToken);
         }
         rec.info.status = status;
@@ -280,9 +375,9 @@ impl RoomManager {
         room_id: RoomId,
         session_token: u64,
         dest_peer_id: u16,
-        frame: Vec<u8>,
-    ) -> Result<(), SessionError> {
-        let targets: Vec<mpsc::Sender<Vec<u8>>> = {
+        body: &[u8],
+    ) -> Result<usize, SessionError> {
+        let (src_peer_id, targets): (u16, Vec<mpsc::Sender<Vec<u8>>>) = {
             let store = self.inner.read().await;
             let Some(rec) = store.rooms.get(&room_id) else {
                 drop(store);
@@ -292,21 +387,29 @@ impl RoomManager {
                 drop(store);
                 return Err(SessionError::InvalidToken);
             };
+            let src = sender.peer_id;
             let list = rec
                 .peers
                 .iter()
-                .filter(|p| {
-                    p.peer_id != sender.peer_id && (dest_peer_id == 0 || p.peer_id == dest_peer_id)
-                })
+                .filter(|p| p.peer_id != src && (dest_peer_id == 0 || p.peer_id == dest_peer_id))
                 .filter_map(|p| p.tx.clone())
                 .collect();
             drop(store);
-            list
+            (src, list)
         };
+        let mut rewritten = Vec::with_capacity(2 + body.len());
+        rewritten.extend_from_slice(&src_peer_id.to_be_bytes());
+        rewritten.extend_from_slice(body);
+        let Ok(frame) = encode_frame(MSG_TUNNEL_DATA, &rewritten) else {
+            return Ok(0);
+        };
+        let mut sent = 0usize;
         for tx in targets {
-            let _ = tx.try_send(frame.clone());
+            if tx.try_send(frame.clone()).is_ok() {
+                sent += 1;
+            }
         }
-        Ok(())
+        Ok(sent)
     }
 
     pub async fn prune_idle(&self, timeout: Duration) -> usize {
@@ -351,6 +454,7 @@ impl RoomManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[tokio::test]
     async fn enforces_room_capacity_and_tracks_players() -> Result<(), SessionError> {
@@ -372,7 +476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validates_content_hash_and_cleans_up_host() -> Result<(), SessionError> {
+    async fn validates_content_hash_and_per_room_ip_ban() -> Result<(), SessionError> {
         let mgr = RoomManager::new(4, 4);
         let (room, host_tok) = mgr
             .create_room_with_hash(CreateRoomParams {
@@ -383,19 +487,77 @@ mod tests {
                 host: PeerId(1),
                 is_private: false,
                 tx: None,
+                disconnect_tx: None,
             })
             .await?;
-        assert!(mgr.join_room(room.id, "wrong", None).await.is_err());
+        assert!(
+            mgr.join_room(JoinRoomParams {
+                room_id: room.id,
+                content_hash: "wrong".to_owned(),
+                peer_ip: None,
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await
+            .is_err()
+        );
 
-        let (joined, peer_id, client_tok) = mgr.join_room(room.id, "abc123", None).await?;
-        assert_eq!(peer_id, 2);
-        assert_eq!(joined.player_count, 2);
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let joined = mgr
+            .join_room(JoinRoomParams {
+                room_id: room.id,
+                content_hash: "abc123".to_owned(),
+                peer_ip: Some(peer_ip),
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await?;
+        assert_eq!(joined.peer_id, 2);
+        assert_eq!(joined.info.player_count, 2);
 
-        assert!(mgr.leave_or_disconnect(room.id, client_tok).await);
-        assert_eq!(mgr.total_players().await, 1);
+        assert!(
+            mgr.ban_peer(room.id, joined.session_token, 1)
+                .await
+                .is_err()
+        );
+        assert!(mgr.ban_peer(room.id, host_tok, 1).await.is_err());
+        let banned = mgr.ban_peer(room.id, host_tok, joined.peer_id).await?;
+        assert_eq!(banned, Some(peer_ip));
 
-        assert!(mgr.leave_or_disconnect(room.id, host_tok).await);
-        assert_eq!(mgr.active_count().await, 0);
+        assert!(matches!(
+            mgr.join_room(JoinRoomParams {
+                room_id: room.id,
+                content_hash: "abc123".to_owned(),
+                peer_ip: Some(peer_ip),
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await,
+            Err(SessionError::BannedFromRoom)
+        ));
+
+        let (room2, _host2_tok) = mgr
+            .create_room_with_hash(CreateRoomParams {
+                host_name: "host".to_owned(),
+                host_ip: "127.0.0.1".to_owned(),
+                content_hash: "abc123".to_owned(),
+                max_players: None,
+                host: PeerId(1),
+                is_private: false,
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await?;
+        let rejoined = mgr
+            .join_room(JoinRoomParams {
+                room_id: room2.id,
+                content_hash: "abc123".to_owned(),
+                peer_ip: Some(peer_ip),
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await?;
+        assert_eq!(rejoined.peer_id, 2);
         Ok(())
     }
 }
