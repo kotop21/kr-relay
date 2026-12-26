@@ -3,10 +3,26 @@ import path from "node:path";
 import { getCacheTargetDir, getProjectRoot, logError, logInfo, logOk, runCommand } from "./common.ts";
 
 const release = process.argv.includes("--release");
-const profile = release ? "release" : "debug";
-const args = ["cargo", "build", ...(release ? ["--release"] : [])];
+let target = "";
+for (let i = 2; i < process.argv.length; i += 1) {
+  const arg = process.argv[i] ?? "";
+  if (arg === "--target" && process.argv[i + 1]) {
+    target = process.argv[i + 1] ?? "";
+    i += 1;
+  } else if (arg.startsWith("--target=")) {
+    target = arg.slice("--target=".length);
+  }
+}
 
-logInfo(`Building kr-relay (${profile})...`);
+const profile = release ? "release" : "debug";
+const args = [
+  "cargo",
+  "build",
+  ...(release ? ["--release"] : []),
+  ...(target ? ["--target", target] : []),
+];
+
+logInfo(`Building kr-relay (${profile}${target ? `, ${target}` : ""})...`);
 const code = await runCommand(args);
 if (code !== 0) {
   logError(`Build failed with exit code ${code}`);
@@ -15,7 +31,12 @@ if (code !== 0) {
 
 const rootDir = getProjectRoot();
 const binName = process.platform === "win32" ? "kr-relay.exe" : "kr-relay";
-const srcBin = path.join(getCacheTargetDir(rootDir), profile, binName);
+const srcBin = path.join(
+  getCacheTargetDir(rootDir),
+  ...(target ? [target] : []),
+  profile,
+  binName,
+);
 if (!existsSync(srcBin)) {
   logError(`Compiled binary not found at ${srcBin}`);
   process.exit(1);

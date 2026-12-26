@@ -39,12 +39,23 @@ jobs:
           - platform: linux-x64
             os: ubuntu-latest
             bin: build/kr-relay
+            target: ""
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            bin: build/kr-relay
+            target: ""
           - platform: windows-x64
             os: windows-latest
             bin: build/kr-relay.exe
+            target: ""
           - platform: macos-arm64
             os: macos-latest
             bin: build/kr-relay
+            target: ""
+          - platform: macos-x64
+            os: macos-latest
+            bin: build/kr-relay
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -52,6 +63,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -62,7 +75,13 @@ jobs:
           bun-version: latest
 
       - name: Build Release Binary
-        run: bun run build:release
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            bun run build:release -- --target "${{ matrix.target }}"
+          else
+            bun run build:release
+          fi
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
