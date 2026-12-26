@@ -7,13 +7,12 @@ use std::sync::Mutex;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use thiserror::Error;
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
-use tracing_subscriber::fmt::time::OffsetTime;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{Layer, fmt};
 
 use crate::config::LoggingConfig;
 
@@ -142,17 +141,131 @@ where
 #[derive(Default)]
 struct MessageVisitor {
     message: String,
+    fields: Vec<String>,
+}
+
+impl MessageVisitor {
+    fn format_combined(&self) -> String {
+        if self.fields.is_empty() {
+            self.message.clone()
+        } else if self.message.is_empty() {
+            self.fields.join(" ")
+        } else {
+            format!("{} {}", self.message, self.fields.join(" "))
+        }
+    }
 }
 
 impl tracing::field::Visit for MessageVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let formatted = format!("{value:?}");
+        let unquoted = formatted
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .map_or_else(|| formatted.clone(), ToOwned::to_owned);
         if field.name() == "message" {
-            let formatted = format!("{value:?}");
-            self.message = formatted
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .map_or_else(|| formatted.clone(), ToOwned::to_owned);
+            self.message = unquoted;
+        } else {
+            self.fields.push(format!("{}={unquoted}", field.name()));
         }
+    }
+}
+
+struct DedupState {
+    last_level: Option<Level>,
+    last_message: String,
+    repeat_count: u32,
+}
+
+impl DedupState {
+    const fn new() -> Self {
+        Self {
+            last_level: None,
+            last_message: String::new(),
+            repeat_count: 0,
+        }
+    }
+
+    fn record(&mut self, level: Level, message: &str) -> u32 {
+        if self.last_level == Some(level) && self.last_message == message {
+            self.repeat_count = self.repeat_count.saturating_add(1);
+        } else {
+            self.last_level = Some(level);
+            self.last_message.clear();
+            self.last_message.push_str(message);
+            self.repeat_count = 1;
+        }
+        self.repeat_count
+    }
+}
+
+pub struct DeduplicatingConsoleLayer {
+    color: bool,
+    state: Mutex<DedupState>,
+}
+
+impl DeduplicatingConsoleLayer {
+    #[must_use]
+    pub const fn new(color: bool) -> Self {
+        Self {
+            color,
+            state: Mutex::new(DedupState::new()),
+        }
+    }
+
+    const fn format_level(&self, level: Level) -> &'static str {
+        if !self.color {
+            return match level {
+                Level::ERROR => "ERROR",
+                Level::WARN => "WARN ",
+                Level::INFO => "INFO ",
+                Level::DEBUG => "DEBUG",
+                Level::TRACE => "TRACE",
+            };
+        }
+        match level {
+            Level::ERROR => "\x1b[31mERROR\x1b[0m",
+            Level::WARN => "\x1b[33mWARN \x1b[0m",
+            Level::INFO => "\x1b[32mINFO \x1b[0m",
+            Level::DEBUG => "\x1b[34mDEBUG\x1b[0m",
+            Level::TRACE => "\x1b[90mTRACE\x1b[0m",
+        }
+    }
+}
+
+impl<S> Layer<S> for DeduplicatingConsoleLayer
+where
+    S: Subscriber,
+{
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let level = *event.metadata().level();
+        let mut visitor = MessageVisitor::default();
+        event.record(&mut visitor);
+        let clean_msg = sanitize_log_message(&visitor.format_combined());
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let ts = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
+        let lvl = self.format_level(level);
+
+        let repeat = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.record(level, &clean_msg)
+        };
+
+        let mut stdout = io::stdout().lock();
+        if repeat > 1 {
+            let badge = if self.color {
+                format!("\x1b[2;33m(x{repeat})\x1b[0m")
+            } else {
+                format!("(x{repeat})")
+            };
+            let _ = write!(stdout, "\x1b[1A\r\x1b[2K{ts} {lvl} {clean_msg} {badge}\n");
+        } else {
+            let _ = writeln!(stdout, "{ts} {lvl} {clean_msg}");
+        }
+        let _ = stdout.flush();
     }
 }
 
@@ -251,34 +364,12 @@ pub fn init_logger(config: &LoggingConfig) -> Result<(), LoggingError> {
         Some(GzipRollingFileLayer::new(config, level)?)
     };
 
-    let fmt_layer = fmt::layer()
-        .with_ansi(config.display.color)
-        .with_target(config.fields.target)
-        .with_thread_names(config.fields.threads)
-        .with_thread_ids(config.fields.thread_ids);
-
-    let init_res = if config.display.timestamp {
-        let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-        let parsed_fmt = time::format_description::parse_owned::<2>(&config.timestamp_format)
-            .unwrap_or_else(|_| {
-                time::macros::format_description!("[hour]:[minute]:[second]")
-                    .to_owned()
-                    .into()
-            });
-        let layer_with_time = fmt_layer.with_timer(OffsetTime::new(offset, parsed_fmt));
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(layer_with_time)
-            .with(file_layer)
-            .try_init()
-    } else {
-        let layer_no_time = fmt_layer.without_time();
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(layer_no_time)
-            .with(file_layer)
-            .try_init()
-    };
+    let console_layer = DeduplicatingConsoleLayer::new(config.display.color);
+    let init_res = tracing_subscriber::registry()
+        .with(env_filter)
+        .with(console_layer)
+        .with(file_layer)
+        .try_init();
 
     init_res.map_err(|_| LoggingError::AlreadyInitialized)
 }
@@ -330,5 +421,15 @@ mod tests {
             .count();
         assert_eq!(gz_count, 1);
         Ok(())
+    }
+
+    #[test]
+    fn deduplicates_identical_console_messages() {
+        let mut st = DedupState::new();
+        assert_eq!(st.record(Level::INFO, "same"), 1);
+        assert_eq!(st.record(Level::INFO, "same"), 2);
+        assert_eq!(st.record(Level::INFO, "same"), 3);
+        assert_eq!(st.record(Level::INFO, "other"), 1);
+        assert_eq!(st.record(Level::WARN, "other"), 1);
     }
 }

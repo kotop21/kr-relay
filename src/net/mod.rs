@@ -352,9 +352,14 @@ async fn cleanup_session(
     active_session: Option<(RoomId, u64)>,
 ) {
     if let Some((room_id, token)) = active_session
-        && let Some((_room_removed, peer_id, host_tx)) =
+        && let Some((room_removed, peer_id, host_tx)) =
             rooms.leave_or_disconnect(room_id, token).await
     {
+        if room_removed {
+            tracing::info!("[LOBBY] Room #{} closed", room_id.0);
+        } else {
+            tracing::info!("[LOBBY] Peer #{} left room #{}", peer_id, room_id.0);
+        }
         if let Some(htx) = host_tx {
             send_json_frame(
                 &htx,
@@ -514,6 +519,12 @@ async fn handle_create_lobby(
     {
         Ok((info, token)) => {
             *active_session = Some((info.id, token));
+            tracing::info!(
+                "[LOBBY] Created room #{} by '{}' (max={})",
+                info.id.0,
+                info.host_name,
+                info.max_players
+            );
             send_json_frame(
                 ctx.tx,
                 MSG_LOBBY_CREATED,
@@ -552,6 +563,15 @@ async fn handle_join_lobby(
     {
         Ok(res) => {
             *active_session = Some((res.info.id, res.session_token));
+            tracing::info!(
+                "[LOBBY] '{}' (peer #{}) joined room #{} ('{}', {}/{})",
+                req.player_name,
+                res.peer_id,
+                res.info.id.0,
+                res.info.host_name,
+                res.info.player_count,
+                res.info.max_players
+            );
             send_json_frame(
                 ctx.tx,
                 MSG_LOBBY_JOINED,
@@ -612,6 +632,37 @@ async fn handle_ban_peer(ctx: &ClientCtx<'_>, payload: &[u8]) {
     }
 }
 
+async fn handle_leave_lobby(
+    ctx: &ClientCtx<'_>,
+    payload: &[u8],
+    active_session: &mut Option<(RoomId, u64)>,
+) {
+    if let Ok(req) = serde_json::from_slice::<LeaveLobbyReq>(payload)
+        && let Some((room_removed, peer_id, host_tx)) = ctx
+            .rooms
+            .leave_or_disconnect(RoomId(req.room_id), req.session_token)
+            .await
+    {
+        *active_session = None;
+        if room_removed {
+            tracing::info!("[LOBBY] Room #{} closed", req.room_id);
+        } else {
+            tracing::info!("[LOBBY] Peer #{} left room #{}", peer_id, req.room_id);
+        }
+        if let Some(htx) = host_tx {
+            send_json_frame(
+                &htx,
+                MSG_PEER_LEFT,
+                &PeerLeftEvent {
+                    room_id: req.room_id,
+                    peer_id,
+                },
+            );
+        }
+        ctx.hub_notify.notify_one();
+    }
+}
+
 async fn dispatch_frame(
     ctx: &ClientCtx<'_>,
     msg_type: u8,
@@ -621,27 +672,7 @@ async fn dispatch_frame(
     match msg_type {
         MSG_CREATE_LOBBY => handle_create_lobby(ctx, payload, active_session).await,
         MSG_JOIN_LOBBY => handle_join_lobby(ctx, payload, active_session).await,
-        MSG_LEAVE_LOBBY => {
-            if let Ok(req) = serde_json::from_slice::<LeaveLobbyReq>(payload)
-                && let Some((_room_removed, peer_id, host_tx)) = ctx
-                    .rooms
-                    .leave_or_disconnect(RoomId(req.room_id), req.session_token)
-                    .await
-            {
-                *active_session = None;
-                if let Some(htx) = host_tx {
-                    send_json_frame(
-                        &htx,
-                        MSG_PEER_LEFT,
-                        &PeerLeftEvent {
-                            room_id: req.room_id,
-                            peer_id,
-                        },
-                    );
-                }
-                ctx.hub_notify.notify_one();
-            }
-        }
+        MSG_LEAVE_LOBBY => handle_leave_lobby(ctx, payload, active_session).await,
         MSG_KEEPALIVE => {
             if let Ok(req) = serde_json::from_slice::<KeepaliveReq>(payload) {
                 ctx.rooms

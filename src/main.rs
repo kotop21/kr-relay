@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use kr_relay::config::{DEFAULT_CONFIG_PATH, load_or_create};
+use kr_relay::config::{ConfigLoadStatus, DEFAULT_CONFIG_PATH, load_or_create};
 use kr_relay::logging::init_logger;
 use kr_relay::runtime::{RelayApp, build_tokio_runtime};
 use tokio::sync::watch;
@@ -37,7 +37,7 @@ fn parse_cli_args() -> CliArgs {
 fn main() -> ExitCode {
     let cli = parse_cli_args();
     let config_path: &Path = &cli.config_path;
-    let (mut config, created) = match load_or_create(config_path) {
+    let (mut config, status) = match load_or_create(config_path) {
         Ok(res) => res,
         Err(err) => {
             let mut stderr = std::io::stderr().lock();
@@ -61,11 +61,22 @@ fn main() -> ExitCode {
         tracing::warn!("{warning}");
     }
 
-    if created {
-        tracing::info!(
-            path = %config_path.display(),
-            "Created default configuration file"
-        );
+    match status {
+        ConfigLoadStatus::Created => {
+            tracing::info!(
+                path = %config_path.display(),
+                "Created default configuration file"
+            );
+        }
+        ConfigLoadStatus::Migrated { added, removed } => {
+            tracing::info!(
+                path = %config_path.display(),
+                added = added.len(),
+                removed = removed.len(),
+                "Migrated configuration file"
+            );
+        }
+        ConfigLoadStatus::Unchanged => {}
     }
 
     let rt = match build_tokio_runtime(&config.runtime) {
