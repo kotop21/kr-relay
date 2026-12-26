@@ -141,17 +141,51 @@ where
 #[derive(Default)]
 struct MessageVisitor {
     message: String,
-    fields: Vec<String>,
+    fields: Vec<(String, String)>,
 }
 
 impl MessageVisitor {
-    fn format_combined(&self) -> String {
+    fn format_plain(&self) -> String {
         if self.fields.is_empty() {
             self.message.clone()
-        } else if self.message.is_empty() {
-            self.fields.join(" ")
         } else {
-            format!("{} {}", self.message, self.fields.join(" "))
+            let joined = self
+                .fields
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if self.message.is_empty() {
+                joined
+            } else {
+                format!("{} {joined}", self.message)
+            }
+        }
+    }
+
+    fn format_styled(&self, color: bool) -> String {
+        if !color {
+            return self.format_plain();
+        }
+        let clean_msg = sanitize_log_message(&self.message);
+        if self.fields.is_empty() {
+            return clean_msg;
+        }
+        let joined = self
+            .fields
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "\x1b[3m{k}\x1b[0m\x1b[2m=\x1b[0m{}",
+                    sanitize_log_message(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean_msg.is_empty() {
+            joined
+        } else {
+            format!("{clean_msg} {joined}")
         }
     }
 }
@@ -166,7 +200,7 @@ impl tracing::field::Visit for MessageVisitor {
         if field.name() == "message" {
             self.message = unquoted;
         } else {
-            self.fields.push(format!("{}={unquoted}", field.name()));
+            self.fields.push((field.name().to_owned(), unquoted));
         }
     }
 }
@@ -201,14 +235,16 @@ impl DedupState {
 
 pub struct DeduplicatingConsoleLayer {
     color: bool,
+    show_target: bool,
     state: Mutex<DedupState>,
 }
 
 impl DeduplicatingConsoleLayer {
     #[must_use]
-    pub const fn new(color: bool) -> Self {
+    pub const fn new(color: bool, show_target: bool) -> Self {
         Self {
             color,
+            show_target,
             state: Mutex::new(DedupState::new()),
         }
     }
@@ -217,18 +253,18 @@ impl DeduplicatingConsoleLayer {
         if !self.color {
             return match level {
                 Level::ERROR => "ERROR",
-                Level::WARN => "WARN ",
-                Level::INFO => "INFO ",
+                Level::WARN => " WARN",
+                Level::INFO => " INFO",
                 Level::DEBUG => "DEBUG",
                 Level::TRACE => "TRACE",
             };
         }
         match level {
             Level::ERROR => "\x1b[31mERROR\x1b[0m",
-            Level::WARN => "\x1b[33mWARN \x1b[0m",
-            Level::INFO => "\x1b[32mINFO \x1b[0m",
+            Level::WARN => "\x1b[33m WARN\x1b[0m",
+            Level::INFO => "\x1b[32m INFO\x1b[0m",
             Level::DEBUG => "\x1b[34mDEBUG\x1b[0m",
-            Level::TRACE => "\x1b[90mTRACE\x1b[0m",
+            Level::TRACE => "\x1b[35mTRACE\x1b[0m",
         }
     }
 }
@@ -238,32 +274,53 @@ where
     S: Subscriber,
 {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let level = *event.metadata().level();
+        let metadata = event.metadata();
+        let level = *metadata.level();
+        let target = metadata.target();
         let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
-        let clean_msg = sanitize_log_message(&visitor.format_combined());
+        let plain_msg = sanitize_log_message(&visitor.format_plain());
+        let dedup_key = format!("{target}: {plain_msg}");
+        let styled_msg = visitor.format_styled(self.color);
         let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-        let ts = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
+        let ts_raw = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
+        let ts = if self.color {
+            format!("\x1b[2m{ts_raw}\x1b[0m")
+        } else {
+            ts_raw
+        };
         let lvl = self.format_level(level);
+        let tgt = if self.show_target {
+            if self.color {
+                format!("\x1b[2m{target}:\x1b[0m ")
+            } else {
+                format!("{target}: ")
+            }
+        } else {
+            String::new()
+        };
 
         let repeat = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.record(level, &clean_msg)
+            guard.record(level, &dedup_key)
         };
 
         let mut stdout = io::stdout().lock();
         if repeat > 1 {
             let badge = if self.color {
-                format!("\x1b[2;33m(x{repeat})\x1b[0m")
+                format!("\x1b[1;33m(x{repeat})\x1b[0m")
             } else {
                 format!("(x{repeat})")
             };
-            let _ = write!(stdout, "\x1b[1A\r\x1b[2K{ts} {lvl} {clean_msg} {badge}\n");
+            let _ = write!(
+                stdout,
+                "\x1b[1A\r\x1b[2K{ts} {lvl} {tgt}{styled_msg} {badge}\n"
+            );
         } else {
-            let _ = writeln!(stdout, "{ts} {lvl} {clean_msg}");
+            let _ = writeln!(stdout, "{ts} {lvl} {tgt}{styled_msg}");
         }
         let _ = stdout.flush();
     }
@@ -364,7 +421,7 @@ pub fn init_logger(config: &LoggingConfig) -> Result<(), LoggingError> {
         Some(GzipRollingFileLayer::new(config, level)?)
     };
 
-    let console_layer = DeduplicatingConsoleLayer::new(config.display.color);
+    let console_layer = DeduplicatingConsoleLayer::new(config.display.color, config.fields.target);
     let init_res = tracing_subscriber::registry()
         .with(env_filter)
         .with(console_layer)

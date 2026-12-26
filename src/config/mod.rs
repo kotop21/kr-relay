@@ -213,12 +213,22 @@ impl Default for LogDisplayOptions {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogFieldOptions {
     pub target: bool,
     pub threads: bool,
     pub thread_ids: bool,
+}
+
+impl Default for LogFieldOptions {
+    fn default() -> Self {
+        Self {
+            target: true,
+            threads: false,
+            thread_ids: false,
+        }
+    }
 }
 
 impl RelayConfig {
