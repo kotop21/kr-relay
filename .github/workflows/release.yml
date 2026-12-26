@@ -6,9 +6,17 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version (e.g. v0.1.0)"
+      release_type:
+        description: "Release type"
         required: true
+        default: latest
+        type: choice
+        options:
+          - latest
+          - pre-release
+      version:
+        description: "Release version (required for latest, leave empty for pre-release)"
+        required: false
         type: string
       create_draft:
         description: "Create Draft GitHub Release"
@@ -20,6 +28,53 @@ permissions:
   contents: write
 
 jobs:
+  resolve-meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Resolve Release Metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            NAME="${GITHUB_REF_NAME}"
+            IS_PRE="false"
+          elif [ "${{ inputs.release_type }}" = "pre-release" ]; then
+            RELEASES_JSON=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" 2>/dev/null || echo "[]")
+            MAX_NUM=$(printf '%s' "$RELEASES_JSON" \
+              | jq -s 'add // [] | [.[] | select(.prerelease == true) | (.name // "") | capture("^Build #(?<n>[0-9]+)$") | (.n | tonumber)] | max // 0' 2>/dev/null || echo "0")
+            if ! printf '%s' "$MAX_NUM" | grep -qE '^[0-9]+$'; then
+              MAX_NUM=0
+            fi
+            NEXT=$((MAX_NUM + 1))
+            TAG="build-${NEXT}"
+            NAME="Build #${NEXT}"
+            IS_PRE="true"
+          else
+            RAW_VER="${{ inputs.version }}"
+            if [ -z "$RAW_VER" ]; then
+              echo "::error::Version is required when release_type is 'latest'."
+              exit 1
+            fi
+            case "$RAW_VER" in
+              v*) TAG="$RAW_VER" ;;
+              *) TAG="v$RAW_VER" ;;
+            esac
+            NAME="$TAG"
+            IS_PRE="false"
+          fi
+
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: tag=${TAG}, name=${NAME}, prerelease=${IS_PRE}"
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -46,7 +101,7 @@ jobs:
         run: bun run test
 
   build:
-    needs: [test]
+    needs: [test, resolve-meta]
     strategy:
       fail-fast: true
       matrix:
@@ -94,25 +149,10 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Resolve Version
-        id: meta
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW_VER="${{ inputs.version }}"
-          else
-            RAW_VER="${GITHUB_REF_NAME}"
-          fi
-          case "$RAW_VER" in
-            v*) VERSION="$RAW_VER" ;;
-            *) VERSION="v$RAW_VER" ;;
-          esac
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
       - name: Build Release Binary
         shell: bash
         env:
-          KR_HUB_BASE_URL: ${{ vars.HUB_URL_RELEASE }}
+          KR_HUB_BASE_URL: ${{ needs.resolve-meta.outputs.is_prerelease == 'true' && vars.HUB_URL_DEV || vars.HUB_URL_RELEASE }}
         run: |
           if [ -n "${{ matrix.target }}" ]; then
             bun run build:release -- --target "${{ matrix.target }}"
@@ -126,7 +166,7 @@ jobs:
         run: |
           mkdir -p dist
           cp build/${{ matrix.bin }} dist/${{ matrix.bin }}
-          tar -czf dist/kr-relay-${{ steps.meta.outputs.version }}-${{ matrix.platform }}.tar.gz -C dist ${{ matrix.bin }}
+          tar -czf dist/kr-relay-${{ needs.resolve-meta.outputs.tag_name }}-${{ matrix.platform }}.tar.gz -C dist ${{ matrix.bin }}
           rm dist/${{ matrix.bin }}
 
       - name: Package Archive (zip)
@@ -134,7 +174,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "build/${{ matrix.bin }}" -DestinationPath "dist/kr-relay-${{ steps.meta.outputs.version }}-${{ matrix.platform }}.zip" -Force
+          Compress-Archive -Path "build/${{ matrix.bin }}" -DestinationPath "dist/kr-relay-${{ needs.resolve-meta.outputs.tag_name }}-${{ matrix.platform }}.zip" -Force
 
       - name: Upload Release Artifact
         uses: actions/upload-artifact@v4
@@ -144,7 +184,7 @@ jobs:
           retention-days: 7
 
   draft-release:
-    needs: [test, build]
+    needs: [test, resolve-meta, build]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.create_draft == true
     runs-on: ubuntu-latest
     steps:
@@ -152,21 +192,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Resolve Version
-        id: meta
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW_VER="${{ inputs.version }}"
-          else
-            RAW_VER="${GITHUB_REF_NAME}"
-          fi
-          case "$RAW_VER" in
-            v*) VERSION="$RAW_VER" ;;
-            *) VERSION="v$RAW_VER" ;;
-          esac
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Download All Release Artifacts
         uses: actions/download-artifact@v4
@@ -177,9 +202,16 @@ jobs:
       - name: Generate Release Notes
         shell: bash
         run: |
-          CURRENT_TAG="${{ steps.meta.outputs.version }}"
-          PREV_TAG=$(git describe --tags --abbrev=0 --match "v*" "${CURRENT_TAG}^" 2>/dev/null || git describe --tags --abbrev=0 --match "v*" 2>/dev/null || true)
+          CURRENT_TAG="${{ needs.resolve-meta.outputs.tag_name }}"
+          RELEASE_NAME="${{ needs.resolve-meta.outputs.release_name }}"
+          IS_PRE="${{ needs.resolve-meta.outputs.is_prerelease }}"
           REPO_URL="${{ github.server_url }}/${{ github.repository }}"
+
+          if [ "$IS_PRE" = "true" ]; then
+            PREV_TAG=$(git describe --tags --abbrev=0 --match "build-*" 2>/dev/null || true)
+          else
+            PREV_TAG=$(git describe --tags --abbrev=0 --match "v*" "${CURRENT_TAG}^" 2>/dev/null || git describe --tags --abbrev=0 --match "v*" 2>/dev/null || true)
+          fi
 
           if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$CURRENT_TAG" ]; then
             RANGE="${PREV_TAG}..HEAD"
@@ -189,11 +221,11 @@ jobs:
 
           COMMITS=$(git log "$RANGE" --no-merges --pretty=format:"- %s ([%h](${REPO_URL}/commit/%H))")
           if [ -z "$COMMITS" ]; then
-            COMMITS="- Release ${CURRENT_TAG}"
+            COMMITS="- Release ${RELEASE_NAME}"
           fi
 
           {
-            echo "# kr-relay ${CURRENT_TAG}!"
+            echo "# kr-relay ${RELEASE_NAME}!"
             echo ""
             echo "## Changes"
             echo ""
@@ -205,9 +237,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: ${{ steps.meta.outputs.version }}
-          name: ${{ steps.meta.outputs.version }}
+          tag_name: ${{ needs.resolve-meta.outputs.tag_name }}
+          name: ${{ needs.resolve-meta.outputs.release_name }}
           body_path: release_notes.md
+          prerelease: ${{ needs.resolve-meta.outputs.is_prerelease == 'true' }}
           draft: true
           preserve_order: true
           files: dist/kr-relay-*
