@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v0.1.0)"
+        required: true
+        type: string
+      create_draft:
+        description: "Create Draft GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Run Lint & Checks
+        run: bun run lint
+
+      - name: Run Unit Tests
+        run: bun run test
+
+  build:
+    needs: [test]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            bin: kr-relay
+            archive: tar.gz
+          - platform: windows-x64
+            os: windows-latest
+            bin: kr-relay.exe
+            archive: zip
+          - platform: macos-arm64
+            os: macos-latest
+            bin: kr-relay
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Resolve Version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_VER="${{ inputs.version }}"
+          else
+            RAW_VER="${GITHUB_REF_NAME}"
+          fi
+          case "$RAW_VER" in
+            v*) VERSION="$RAW_VER" ;;
+            *) VERSION="v$RAW_VER" ;;
+          esac
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Release Binary
+        run: bun run build:release
+
+      - name: Package Archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp build/${{ matrix.bin }} dist/${{ matrix.bin }}
+          tar -czf dist/kr-relay-${{ steps.meta.outputs.version }}-${{ matrix.platform }}.tar.gz -C dist ${{ matrix.bin }}
+          rm dist/${{ matrix.bin }}
+
+      - name: Package Archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "build/${{ matrix.bin }}" -DestinationPath "dist/kr-relay-${{ steps.meta.outputs.version }}-${{ matrix.platform }}.zip" -Force
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/kr-relay-*
+          retention-days: 7
+
+  draft-release:
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.create_draft == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_VER="${{ inputs.version }}"
+          else
+            RAW_VER="${GITHUB_REF_NAME}"
+          fi
+          case "$RAW_VER" in
+            v*) VERSION="$RAW_VER" ;;
+            *) VERSION="v$RAW_VER" ;;
+          esac
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download All Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate Release Notes
+        shell: bash
+        run: |
+          CURRENT_TAG="${{ steps.meta.outputs.version }}"
+          PREV_TAG=$(git describe --tags --abbrev=0 --match "v*" "${CURRENT_TAG}^" 2>/dev/null || git describe --tags --abbrev=0 --match "v*" 2>/dev/null || true)
+          REPO_URL="${{ github.server_url }}/${{ github.repository }}"
+
+          if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$CURRENT_TAG" ]; then
+            RANGE="${PREV_TAG}..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+
+          COMMITS=$(git log "$RANGE" --no-merges --pretty=format:"- %s ([%h](${REPO_URL}/commit/%H))")
+          if [ -z "$COMMITS" ]; then
+            COMMITS="- Release ${CURRENT_TAG}"
+          fi
+
+          {
+            echo "# kr-relay ${CURRENT_TAG}!"
+            echo ""
+            echo "## Changes"
+            echo ""
+            echo "$COMMITS"
+          } > release_notes.md
+
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          name: ${{ steps.meta.outputs.version }}
+          body_path: release_notes.md
+          draft: true
+          preserve_order: true
+          files: dist/kr-relay-*
