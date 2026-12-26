@@ -17,7 +17,7 @@ use crate::protocol::{
     MSG_UPDATE_STATUS, PROBE_PACKET_LEN, PROBE_REQUEST_MAGIC, ProtocolHandler, UpdateStatusReq,
     build_probe_response, decode_frame_header, encode_frame, format_hex_preview,
 };
-use crate::session::{PeerId, RoomId, RoomManager, SessionError};
+use crate::session::{CreateRoomParams, PeerId, RoomId, RoomManager, SessionError};
 
 const UDP_BUFFER_SIZE: usize = 65_535;
 const PEER_QUEUE_CAP: usize = 64;
@@ -381,6 +381,7 @@ async fn handle_tcp_client(
         dispatch_frame(
             msg_type,
             &payload,
+            peer,
             &rooms,
             &hub_notify,
             &tx,
@@ -400,6 +401,7 @@ async fn handle_tcp_client(
 
 async fn handle_create_lobby(
     payload: &[u8],
+    peer: SocketAddr,
     rooms: &RoomManager,
     hub_notify: &Arc<Notify>,
     tx: &mpsc::Sender<Vec<u8>>,
@@ -415,14 +417,15 @@ async fn handle_create_lobby(
         return;
     }
     match rooms
-        .create_room_with_hash(
+        .create_room_with_hash(CreateRoomParams {
             host_name,
-            req.content_hash,
-            req.max_players,
-            PeerId(1),
-            false,
-            Some(tx.clone()),
-        )
+            host_ip: peer.ip().to_string(),
+            content_hash: req.content_hash,
+            max_players: req.max_players,
+            host: PeerId(1),
+            is_private: false,
+            tx: Some(tx.clone()),
+        })
         .await
     {
         Ok((info, token)) => {
@@ -468,6 +471,7 @@ async fn handle_join_lobby(
                     peer_id,
                     session_token: token,
                     host_name: info.host_name,
+                    host_ip: info.host_ip,
                     player_count: info.player_count,
                     max_players: info.max_players,
                 },
@@ -481,6 +485,7 @@ async fn handle_join_lobby(
 async fn dispatch_frame(
     msg_type: u8,
     payload: &[u8],
+    peer: SocketAddr,
     rooms: &RoomManager,
     hub_notify: &Arc<Notify>,
     tx: &mpsc::Sender<Vec<u8>>,
@@ -488,7 +493,7 @@ async fn dispatch_frame(
 ) {
     match msg_type {
         MSG_CREATE_LOBBY => {
-            handle_create_lobby(payload, rooms, hub_notify, tx, active_session).await;
+            handle_create_lobby(payload, peer, rooms, hub_notify, tx, active_session).await;
         }
         MSG_JOIN_LOBBY => {
             handle_join_lobby(payload, rooms, hub_notify, tx, active_session).await;

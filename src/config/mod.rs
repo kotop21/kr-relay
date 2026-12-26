@@ -42,7 +42,7 @@ enabled = false
 # Use "base" for the default hub (overridable via KR_HUB_BASE_URL),
 # or provide an explicit URL such as "http://127.0.0.1:3010".
 endpoint = "base"
-heartbeat_interval_secs = 15
+heartbeat_interval_secs = 60
 
 [logging]
 enabled = true

@@ -18,7 +18,7 @@ fn parse_cli_args() -> CliArgs {
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--debug-packets" => debug_packets = true,
+            "-debug" | "--debug" | "-d" | "--debug-packets" => debug_packets = true,
             "--config" => {
                 if let Some(next) = iter.next() {
                     config_path = PathBuf::from(next);

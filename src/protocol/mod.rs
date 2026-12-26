@@ -84,6 +84,7 @@ pub struct LobbyJoinedResp {
     pub peer_id: u16,
     pub session_token: u64,
     pub host_name: String,
+    pub host_ip: String,
     pub player_count: usize,
     pub max_players: usize,
 }

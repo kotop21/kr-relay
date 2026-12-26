@@ -24,6 +24,7 @@ pub enum LobbyStatus {
 pub struct RoomInfo {
     pub id: RoomId,
     pub host_name: String,
+    pub host_ip: String,
     pub host: PeerId,
     pub content_hash: String,
     pub status: LobbyStatus,
@@ -85,6 +86,16 @@ impl RoomStore {
     }
 }
 
+pub struct CreateRoomParams {
+    pub host_name: String,
+    pub host_ip: String,
+    pub content_hash: String,
+    pub max_players: Option<usize>,
+    pub host: PeerId,
+    pub is_private: bool,
+    pub tx: Option<mpsc::Sender<Vec<u8>>>,
+}
+
 impl RoomManager {
     #[must_use]
     pub fn new(max_rooms: usize, max_players_per_room: usize) -> Self {
@@ -102,19 +113,22 @@ impl RoomManager {
         is_private: bool,
     ) -> Result<RoomInfo, SessionError> {
         let (info, _token) = self
-            .create_room_with_hash(host_name, String::new(), None, host, is_private, None)
+            .create_room_with_hash(CreateRoomParams {
+                host_name,
+                host_ip: String::new(),
+                content_hash: String::new(),
+                max_players: None,
+                host,
+                is_private,
+                tx: None,
+            })
             .await?;
         Ok(info)
     }
 
     pub async fn create_room_with_hash(
         &self,
-        host_name: String,
-        content_hash: String,
-        max_players: Option<usize>,
-        host: PeerId,
-        is_private: bool,
-        tx: Option<mpsc::Sender<Vec<u8>>>,
+        params: CreateRoomParams,
     ) -> Result<(RoomInfo, u64), SessionError> {
         let mut store = self.inner.write().await;
         if store.rooms.len() >= self.max_rooms {
@@ -123,21 +137,23 @@ impl RoomManager {
         store.next_room_id += 1;
         let id = RoomId(store.next_room_id);
         let token = store.alloc_token();
-        let clamped_max = max_players
+        let clamped_max = params
+            .max_players
             .unwrap_or(self.max_players_per_room)
             .clamp(2, self.max_players_per_room.max(2));
-        let status = if is_private {
+        let status = if params.is_private {
             LobbyStatus::Private
         } else {
             LobbyStatus::Open
         };
         let info = RoomInfo {
             id,
-            host_name,
-            host,
-            content_hash,
+            host_name: params.host_name,
+            host_ip: params.host_ip,
+            host: params.host,
+            content_hash: params.content_hash,
             status,
-            is_private,
+            is_private: params.is_private,
             player_count: 1,
             max_players: clamped_max,
         };
@@ -151,7 +167,7 @@ impl RoomManager {
                     peer_id: 1,
                     session_token: token,
                     is_host: true,
-                    tx,
+                    tx: params.tx,
                 }],
             },
         );
@@ -359,14 +375,15 @@ mod tests {
     async fn validates_content_hash_and_cleans_up_host() -> Result<(), SessionError> {
         let mgr = RoomManager::new(4, 4);
         let (room, host_tok) = mgr
-            .create_room_with_hash(
-                "host".to_owned(),
-                "abc123".to_owned(),
-                None,
-                PeerId(1),
-                false,
-                None,
-            )
+            .create_room_with_hash(CreateRoomParams {
+                host_name: "host".to_owned(),
+                host_ip: "127.0.0.1".to_owned(),
+                content_hash: "abc123".to_owned(),
+                max_players: None,
+                host: PeerId(1),
+                is_private: false,
+                tx: None,
+            })
             .await?;
         assert!(mgr.join_room(room.id, "wrong", None).await.is_err());
 
