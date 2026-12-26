@@ -1,7 +1,7 @@
 # kr-relay — Agent & Engineering Guidelines
 
 ## 1. Project Overview
-`kr-relay` is a federated, community-hostable asynchronous UDP/TCP relay server for *Rise & Fall: Civilizations at War* (`RafKREngine`). It lets players host and join multiplayer games over the internet (including behind `playit.gg` or direct port-forwarding) while keeping the original game LAN protocol intact.
+`kr-relay` is a federated, community-hostable asynchronous UDP/TCP relay server for *Rise & Fall: Civilizations at War* (`KREngine`). It lets players host and join multiplayer games over the internet (including behind `playit.gg` or direct port-forwarding) while keeping the original game LAN protocol intact.
 
 ## 2. Modular Architecture
 Keep every subsystem isolated behind clean module boundaries under `src/`:

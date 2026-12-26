@@ -3,8 +3,8 @@ name = "kr-relay"
 version = "0.1.0"
 edition = "2024"
 authors = ["kotop21"]
-description = "Async UDP/TCP relay server for Rise & Fall: Civilizations at War (RafKREngine)"
-license = "MIT"
+description = "Async UDP/TCP relay server for Rise & Fall: Civilizations at War (KREngine)"
+license = "Apache-2.0"
 
 [lib]
 name = "kr_relay"
