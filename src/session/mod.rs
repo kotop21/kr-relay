@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc, watch};
+use tokio::time::timeout;
 
-use crate::protocol::{MSG_TUNNEL_DATA, encode_frame};
+use crate::protocol::{MSG_FASTXFER_DATA, MSG_TUNNEL_DATA, encode_frame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoomId(pub u64);
@@ -412,6 +413,55 @@ impl RoomManager {
         Ok(sent)
     }
 
+    pub async fn relay_fastxfer_data(
+        &self,
+        room_id: RoomId,
+        session_token: u64,
+        dest_peer_id: u16,
+        body: &[u8],
+    ) -> Result<usize, SessionError> {
+        let (src_peer_id, targets): (u16, Vec<mpsc::Sender<Vec<u8>>>) = {
+            let store = self.inner.read().await;
+            let Some(rec) = store.rooms.get(&room_id) else {
+                drop(store);
+                return Err(SessionError::RoomNotFound(room_id.0));
+            };
+            let Some(sender) = rec
+                .peers
+                .iter()
+                .find(|p| p.session_token == session_token && p.is_host)
+            else {
+                drop(store);
+                return Err(SessionError::InvalidToken);
+            };
+            let src = sender.peer_id;
+            let list = rec
+                .peers
+                .iter()
+                .filter(|p| p.peer_id != src && (dest_peer_id == 0 || p.peer_id == dest_peer_id))
+                .filter_map(|p| p.tx.clone())
+                .collect();
+            drop(store);
+            (src, list)
+        };
+        let mut rewritten = Vec::with_capacity(2 + body.len());
+        rewritten.extend_from_slice(&src_peer_id.to_be_bytes());
+        rewritten.extend_from_slice(body);
+        let Ok(frame) = encode_frame(MSG_FASTXFER_DATA, &rewritten) else {
+            return Ok(0);
+        };
+        let mut sent = 0usize;
+        for tx in targets {
+            if matches!(
+                timeout(Duration::from_secs(5), tx.send(frame.clone())).await,
+                Ok(Ok(()))
+            ) {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
     pub async fn prune_idle(&self, timeout: Duration) -> usize {
         let mut store = self.inner.write().await;
         let now = Instant::now();
@@ -558,6 +608,46 @@ mod tests {
             })
             .await?;
         assert_eq!(rejoined.peer_id, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fastxfer_relay_is_host_only() -> Result<(), SessionError> {
+        let mgr = RoomManager::new(4, 4);
+        let (peer_tx, mut peer_rx) = mpsc::channel::<Vec<u8>>(4);
+        let (room, host_tok) = mgr
+            .create_room_with_hash(CreateRoomParams {
+                host_name: "host".to_owned(),
+                host_ip: "127.0.0.1".to_owned(),
+                content_hash: "h".to_owned(),
+                max_players: None,
+                host: PeerId(1),
+                is_private: false,
+                tx: None,
+                disconnect_tx: None,
+            })
+            .await?;
+        let joined = mgr
+            .join_room(JoinRoomParams {
+                room_id: room.id,
+                content_hash: "h".to_owned(),
+                peer_ip: None,
+                tx: Some(peer_tx),
+                disconnect_tx: None,
+            })
+            .await?;
+
+        assert!(matches!(
+            mgr.relay_fastxfer_data(room.id, joined.session_token, 1, b"nope")
+                .await,
+            Err(SessionError::InvalidToken)
+        ));
+        let sent = mgr
+            .relay_fastxfer_data(room.id, host_tok, 0, b"RAF2data")
+            .await?;
+        assert_eq!(sent, 1);
+        let frame = peer_rx.try_recv().ok();
+        assert!(frame.is_some());
         Ok(())
     }
 }

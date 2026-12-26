@@ -11,17 +11,20 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use crate::config::LimitsConfig;
 use crate::protocol::{
-    BanPeerReq, CreateLobbyReq, ErrorResp, FRAME_HEADER_LEN, FRAME_MAGIC, JoinLobbyReq,
-    KeepaliveReq, LeaveLobbyReq, LobbyCreatedResp, LobbyJoinedResp, MSG_BAN_PEER, MSG_CREATE_LOBBY,
-    MSG_ERROR, MSG_JOIN_LOBBY, MSG_KEEPALIVE, MSG_LEAVE_LOBBY, MSG_LOBBY_CREATED, MSG_LOBBY_JOINED,
-    MSG_PEER_JOINED, MSG_PEER_LEFT, MSG_TUNNEL_DATA, MSG_UPDATE_STATUS, PROBE_PACKET_LEN,
-    PROBE_REQUEST_MAGIC, PeerJoinedEvent, PeerLeftEvent, ProtocolHandler, UpdateStatusReq,
-    build_probe_response, decode_frame_header, format_hex_preview,
+    BanPeerReq, CreateLobbyReq, ErrorResp, FASTXFER_MAX_PAYLOAD_BYTES, FRAME_HEADER_LEN,
+    FRAME_MAGIC, JoinLobbyReq, KeepaliveReq, LeaveLobbyReq, LobbyCreatedResp, LobbyJoinedResp,
+    MSG_BAN_PEER, MSG_CREATE_LOBBY, MSG_ERROR, MSG_FASTXFER_DATA, MSG_JOIN_LOBBY, MSG_KEEPALIVE,
+    MSG_LEAVE_LOBBY, MSG_LOBBY_CREATED, MSG_LOBBY_JOINED, MSG_PEER_JOINED, MSG_PEER_LEFT,
+    MSG_TUNNEL_DATA, MSG_UPDATE_STATUS, PROBE_PACKET_LEN, PROBE_REQUEST_MAGIC, PeerJoinedEvent,
+    PeerLeftEvent, ProtocolHandler, UpdateStatusReq, build_probe_response, decode_frame_header,
+    format_hex_preview,
 };
 use crate::session::{CreateRoomParams, JoinRoomParams, PeerId, RoomId, RoomManager, SessionError};
 
 const UDP_BUFFER_SIZE: usize = 65_535;
 const PEER_QUEUE_CAP: usize = 128;
+const FASTXFER_MAX_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
+const FASTXFER_MAX_PACKETS_PER_SEC: u32 = 2048;
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -292,6 +295,28 @@ struct ClientCtx<'a> {
     debug_packets: bool,
 }
 
+fn allow_frame(
+    msg_type: u8,
+    frame_bytes: usize,
+    rate: &mut RateWindow,
+    fastxfer_rate: &mut RateWindow,
+    limits: &LimitsConfig,
+) -> bool {
+    if msg_type == MSG_FASTXFER_DATA {
+        fastxfer_rate.allow(
+            frame_bytes,
+            FASTXFER_MAX_PACKETS_PER_SEC,
+            FASTXFER_MAX_BYTES_PER_SEC,
+        )
+    } else {
+        rate.allow(
+            frame_bytes,
+            limits.max_packets_per_sec,
+            limits.max_bytes_per_sec,
+        )
+    }
+}
+
 async fn cleanup_session(
     rooms: &RoomManager,
     hub_notify: &Arc<Notify>,
@@ -337,6 +362,7 @@ async fn handle_tcp_client(
 
     let mut active_session: Option<(RoomId, u64)> = None;
     let mut rate = RateWindow::new();
+    let mut fastxfer_rate = RateWindow::new();
     let mut prefix = [0_u8; 4];
     let ctx = ClientCtx {
         peer,
@@ -388,17 +414,22 @@ async fn handle_tcp_client(
         hdr[..4].copy_from_slice(&prefix);
         hdr[4..].copy_from_slice(&hdr_tail);
 
-        let Ok((msg_type, _flags, payload_len)) =
-            decode_frame_header(&hdr, limits.max_packet_bytes)
-        else {
+        let max_len = if hdr[4] == MSG_FASTXFER_DATA {
+            limits.max_packet_bytes.max(FASTXFER_MAX_PAYLOAD_BYTES)
+        } else {
+            limits.max_packet_bytes
+        };
+        let Ok((msg_type, _flags, payload_len)) = decode_frame_header(&hdr, max_len) else {
             send_error(&tx, "FRAME_TOO_LARGE", "Packet exceeds max_packet_bytes");
             break;
         };
 
-        if !rate.allow(
+        if !allow_frame(
+            msg_type,
             payload_len + FRAME_HEADER_LEN,
-            limits.max_packets_per_sec,
-            limits.max_bytes_per_sec,
+            &mut rate,
+            &mut fastxfer_rate,
+            &limits,
         ) {
             tracing::warn!("[TCP] peer={peer} exceeded rate limit; closing");
             break;
@@ -623,6 +654,26 @@ async fn dispatch_frame(
                 {
                     tracing::info!(
                         "[TCP OUT] room={} dest={dest_peer_id} sent={sent} len={}",
+                        room_id.0,
+                        body.len()
+                    );
+                }
+            }
+        }
+        MSG_FASTXFER_DATA => {
+            if let Some((room_id, token)) = *active_session
+                && payload.len() >= 2
+            {
+                let dest_peer_id = u16::from_be_bytes([payload[0], payload[1]]);
+                let body = &payload[2..];
+                if let Ok(sent) = ctx
+                    .rooms
+                    .relay_fastxfer_data(room_id, token, dest_peer_id, body)
+                    .await
+                    && ctx.debug_packets
+                {
+                    tracing::info!(
+                        "[TCP FASTXFER] room={} dest={dest_peer_id} sent={sent} len={}",
                         room_id.0,
                         body.len()
                     );

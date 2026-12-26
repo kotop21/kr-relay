@@ -27,6 +27,8 @@ pub const MSG_UPDATE_STATUS: u8 = 0x09;
 pub const MSG_BAN_PEER: u8 = 0x0A;
 pub const MSG_PEER_JOINED: u8 = 0x0B;
 pub const MSG_PEER_LEFT: u8 = 0x0C;
+pub const MSG_FASTXFER_DATA: u8 = 0x0D;
+pub const FASTXFER_MAX_PAYLOAD_BYTES: usize = 32_768;
 
 const HEX_PREVIEW_BYTES: usize = 32;
 
