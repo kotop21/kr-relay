@@ -133,7 +133,7 @@ impl RelayApp {
                         _ = interval.tick() => {
                             let removed = prune_rooms.prune_idle(idle_timeout).await;
                             if removed > 0 {
-                                tracing::info!("[LOBBY] Pruned {removed} idle room(s)");
+                                tracing::info!("Pruned {removed} idle room(s)");
                                 prune_notify.notify_one();
                             }
                         }

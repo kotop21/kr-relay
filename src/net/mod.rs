@@ -139,13 +139,13 @@ impl UdpTransport {
                     }
                     let slice = &buf[..len];
                     if self.debug_packets {
-                        tracing::info!("[UDP IN] peer={peer} len={len} hex={}", format_hex_preview(slice));
+                        tracing::info!("UDP in peer={peer} len={len} hex={}", format_hex_preview(slice));
                     }
                     if let Some(reply) = build_probe_response(slice) {
                         if let Err(err) = self.socket.send_to(&reply, peer).await {
                             tracing::warn!(%peer, error = %err, "Failed to send UDP probe reply");
                         } else if self.debug_packets {
-                            tracing::info!("[UDP OUT] peer={peer} len={} hex={}", reply.len(), format_hex_preview(&reply));
+                            tracing::info!("UDP out peer={peer} len={} hex={}", reply.len(), format_hex_preview(&reply));
                         }
                         continue;
                     }
@@ -167,7 +167,7 @@ impl UdpTransport {
                             }
                             if self.debug_packets {
                                 tracing::info!(
-                                    "[UDP RELAY] room={} src={src_peer_id} dest={} targets={} len={}",
+                                    "UDP relay room={} src={src_peer_id} dest={} targets={} len={}",
                                     pkt.room_id,
                                     pkt.peer_id,
                                     targets.len(),
@@ -358,9 +358,9 @@ async fn cleanup_session(
             rooms.leave_or_disconnect(room_id, token).await
     {
         if room_removed {
-            tracing::info!("[LOBBY] Room #{} closed", room_id.0);
+            tracing::info!("Room #{} closed", room_id.0);
         } else {
-            tracing::info!("[LOBBY] Peer #{} left room #{}", peer_id, room_id.0);
+            tracing::info!("Peer #{} left room #{}", peer_id, room_id.0);
         }
         if let Some(htx) = host_tx {
             send_json_frame(
@@ -413,7 +413,7 @@ async fn handle_tcp_client(
         tokio::select! {
             _ = disconnect_rx.changed() => {
                 if *disconnect_rx.borrow() {
-                    tracing::info!("[TCP] Disconnecting peer={peer} (banned/kicked)");
+                    tracing::info!("Disconnecting peer={peer} (banned/kicked)");
                     break;
                 }
             }
@@ -438,7 +438,7 @@ async fn handle_tcp_client(
             continue;
         }
         if &prefix != FRAME_MAGIC {
-            tracing::debug!("[TCP] Unknown frame prefix from peer={peer}; closing");
+            tracing::debug!("Unknown TCP frame prefix from peer={peer}; closing");
             break;
         }
 
@@ -467,7 +467,7 @@ async fn handle_tcp_client(
             &mut fastxfer_rate,
             &limits,
         ) {
-            tracing::warn!("[TCP] peer={peer} exceeded rate limit; closing");
+            tracing::warn!("Peer {peer} exceeded rate limit; closing");
             break;
         }
 
@@ -478,7 +478,7 @@ async fn handle_tcp_client(
 
         if debug_packets {
             tracing::info!(
-                "[TCP IN] peer={peer} type=0x{msg_type:02x} len={payload_len} hex={}",
+                "TCP in peer={peer} type=0x{msg_type:02x} len={payload_len} hex={}",
                 format_hex_preview(&payload)
             );
         }
@@ -521,11 +521,7 @@ async fn handle_create_lobby(
     {
         Ok((info, token)) => {
             *active_session = Some((info.id, token));
-            tracing::info!(
-                "[LOBBY] Created room #{} by '{}'",
-                info.id.0,
-                info.host_name
-            );
+            tracing::info!("Created room #{} by '{}'", info.id.0, info.host_name);
             send_json_frame(
                 ctx.tx,
                 MSG_LOBBY_CREATED,
@@ -565,7 +561,7 @@ async fn handle_join_lobby(
         Ok(res) => {
             *active_session = Some((res.info.id, res.session_token));
             tracing::info!(
-                "[LOBBY] '{}' (peer #{}) joined room #{} ('{}', players={})",
+                "'{}' (peer #{}) joined room #{} ('{}', players={})",
                 req.player_name,
                 res.peer_id,
                 res.info.id.0,
@@ -600,7 +596,7 @@ async fn handle_join_lobby(
         }
         Err(err) => {
             tracing::warn!(
-                "[LOBBY] Join rejected for '{}' on room #{}: {}",
+                "Join rejected for '{}' on room #{}: {}",
                 req.player_name,
                 req.room_id,
                 session_err_code(&err)
@@ -622,9 +618,9 @@ async fn handle_ban_peer(ctx: &ClientCtx<'_>, payload: &[u8]) {
     {
         Ok(ip) => {
             tracing::info!(
-                "[BAN] room={} target_peer={} ip={ip:?}",
-                req.room_id,
-                req.target_peer_id
+                "Banned peer #{} from room #{} (ip={ip:?})",
+                req.target_peer_id,
+                req.room_id
             );
             send_json_frame(
                 ctx.tx,
@@ -653,9 +649,9 @@ async fn handle_leave_lobby(
     {
         *active_session = None;
         if room_removed {
-            tracing::info!("[LOBBY] Room #{} closed", req.room_id);
+            tracing::info!("Room #{} closed", req.room_id);
         } else {
-            tracing::info!("[LOBBY] Peer #{} left room #{}", peer_id, req.room_id);
+            tracing::info!("Peer #{} left room #{}", peer_id, req.room_id);
         }
         if let Some(htx) = host_tx {
             send_json_frame(
@@ -707,15 +703,15 @@ async fn dispatch_frame(
                     if prev_status != new_status {
                         match (prev_status, new_status) {
                             (_, LobbyStatus::InGame) => tracing::info!(
-                                "[LOBBY] Match started in room #{} ('{host_name}')",
+                                "Match started in room #{} ('{host_name}')",
                                 req.room_id
                             ),
                             (LobbyStatus::InGame, LobbyStatus::Open) => tracing::info!(
-                                "[LOBBY] Match ended in room #{} ('{host_name}')",
+                                "Match ended in room #{} ('{host_name}')",
                                 req.room_id
                             ),
                             _ => tracing::info!(
-                                "[LOBBY] Room #{} ('{host_name}') status -> {new_status:?}",
+                                "Room #{} ('{host_name}') status changed to {new_status:?}",
                                 req.room_id
                             ),
                         }
@@ -739,7 +735,7 @@ async fn dispatch_frame(
                     && ctx.debug_packets
                 {
                     tracing::info!(
-                        "[TCP OUT] room={} dest={dest_peer_id} sent={sent} len={}",
+                        "TCP out room={} dest={dest_peer_id} sent={sent} len={}",
                         room_id.0,
                         body.len()
                     );
@@ -759,7 +755,7 @@ async fn dispatch_frame(
                     && ctx.debug_packets
                 {
                     tracing::info!(
-                        "[TCP FASTXFER] room={} dest={dest_peer_id} sent={sent} len={}",
+                        "TCP fastxfer room={} dest={dest_peer_id} sent={sent} len={}",
                         room_id.0,
                         body.len()
                     );

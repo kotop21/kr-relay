@@ -235,18 +235,18 @@ impl HubConnector for HttpHubConnector {
                         match Self::heartbeat(&client, &endpoint, reg, rooms).await {
                             Ok(true) => {
                                 if !hub_online {
-                                    tracing::info!("[HUB] Reconnected to kr-hub ({})", reg.display_name);
+                                    tracing::info!("Reconnected to kr-hub ({})", reg.display_name);
                                     hub_online = true;
                                 }
                             }
                             Ok(false) => {
-                                tracing::warn!("[HUB] Session expired on kr-hub; re-registering...");
+                                tracing::warn!("Session expired on kr-hub; re-registering...");
                                 active_reg = None;
                                 hub_online = false;
                             }
                             Err(err) => {
                                 if hub_online {
-                                    tracing::warn!("[HUB] Lost connection to kr-hub ({endpoint}): {err}");
+                                    tracing::warn!("Lost connection to kr-hub ({endpoint}): {err}");
                                     hub_online = false;
                                 }
                             }
@@ -258,25 +258,25 @@ impl HubConnector for HttpHubConnector {
                         match Self::heartbeat(&client, &endpoint, reg, rooms).await {
                             Ok(true) => {
                                 if !hub_online {
-                                    tracing::info!("[HUB] Reconnected to kr-hub ({})", reg.display_name);
+                                    tracing::info!("Reconnected to kr-hub ({})", reg.display_name);
                                     hub_online = true;
                                 }
                             }
                             Ok(false) => {
-                                tracing::warn!("[HUB] Session expired on kr-hub; re-registering...");
+                                tracing::warn!("Session expired on kr-hub; re-registering...");
                                 active_reg = None;
                                 hub_online = false;
                             }
                             Err(err) => {
                                 if hub_online {
-                                    tracing::warn!("[HUB] Lost connection to kr-hub ({endpoint}): {err}");
+                                    tracing::warn!("Lost connection to kr-hub ({endpoint}): {err}");
                                     hub_online = false;
                                 }
                             }
                         }
                     } else if let Ok(reg) = Self::register(&client, &endpoint, server_cfg).await {
                         tracing::info!(
-                            "[HUB] Reconnected to kr-hub (id={}, name='{}')",
+                            "Reconnected to kr-hub (id={}, name='{}')",
                             reg.relay_id,
                             reg.display_name
                         );
