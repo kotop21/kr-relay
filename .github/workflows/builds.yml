@@ -76,6 +76,8 @@ jobs:
 
       - name: Build Release Binary
         shell: bash
+        env:
+          KR_HUB_BASE_URL: ${{ vars.HUB_URL_DEV }}
         run: |
           if [ -n "${{ matrix.target }}" ]; then
             bun run build:release -- --target "${{ matrix.target }}"

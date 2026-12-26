@@ -9,7 +9,10 @@ use tokio::sync::{Notify, watch};
 use crate::config::{HubConfig, ServerConfig};
 use crate::session::{LobbyStatus, RoomManager};
 
-const DEFAULT_BASE_HUB_URL: &str = "http://127.0.0.1:3010";
+const DEFAULT_BASE_HUB_URL: &str = match option_env!("KR_HUB_BASE_URL") {
+    Some(url) if !url.is_empty() => url,
+    _ => "http://127.0.0.1:3010",
+};
 const HUB_REQUEST_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Error)]
