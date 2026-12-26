@@ -19,7 +19,9 @@ use crate::protocol::{
     PeerLeftEvent, ProtocolHandler, UpdateStatusReq, build_probe_response, decode_frame_header,
     decode_udp_relay, encode_udp_relay, format_hex_preview,
 };
-use crate::session::{CreateRoomParams, JoinRoomParams, PeerId, RoomId, RoomManager, SessionError};
+use crate::session::{
+    CreateRoomParams, JoinRoomParams, LobbyStatus, PeerId, RoomId, RoomManager, SessionError,
+};
 
 const UDP_BUFFER_SIZE: usize = 65_535;
 const PEER_QUEUE_CAP: usize = 128;
@@ -598,7 +600,15 @@ async fn handle_join_lobby(
             }
             ctx.hub_notify.notify_one();
         }
-        Err(err) => send_error(ctx.tx, session_err_code(&err), err.to_string()),
+        Err(err) => {
+            tracing::warn!(
+                "[LOBBY] Join rejected for '{}' on room #{}: {}",
+                req.player_name,
+                req.room_id,
+                session_err_code(&err)
+            );
+            send_error(ctx.tx, session_err_code(&err), err.to_string());
+        }
     }
 }
 
@@ -695,7 +705,25 @@ async fn dispatch_frame(
                 )
                 .await
             {
-                Ok(()) => ctx.hub_notify.notify_one(),
+                Ok((host_name, prev_status, new_status)) => {
+                    if prev_status != new_status {
+                        match (prev_status, new_status) {
+                            (_, LobbyStatus::InGame) => tracing::info!(
+                                "[LOBBY] Match started in room #{} ('{host_name}')",
+                                req.room_id
+                            ),
+                            (LobbyStatus::InGame, LobbyStatus::Open) => tracing::info!(
+                                "[LOBBY] Match ended in room #{} ('{host_name}')",
+                                req.room_id
+                            ),
+                            _ => tracing::info!(
+                                "[LOBBY] Room #{} ('{host_name}') status -> {new_status:?}",
+                                req.room_id
+                            ),
+                        }
+                    }
+                    ctx.hub_notify.notify_one();
+                }
                 Err(err) => send_error(ctx.tx, session_err_code(&err), err.to_string()),
             }
         }

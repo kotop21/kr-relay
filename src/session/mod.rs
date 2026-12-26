@@ -351,7 +351,7 @@ impl RoomManager {
         session_token: u64,
         status: LobbyStatus,
         player_count: Option<usize>,
-    ) -> Result<(), SessionError> {
+    ) -> Result<(String, LobbyStatus, LobbyStatus), SessionError> {
         let mut store = self.inner.write().await;
         let Some(rec) = store.rooms.get_mut(&room_id) else {
             drop(store);
@@ -365,13 +365,15 @@ impl RoomManager {
             drop(store);
             return Err(SessionError::InvalidToken);
         }
+        let prev_status = rec.info.status;
         rec.info.status = status;
         if let Some(cnt) = player_count {
             rec.info.player_count = cnt.clamp(1, rec.info.max_players);
         }
         rec.last_seen = Instant::now();
+        let host_name = rec.info.host_name.clone();
         drop(store);
-        Ok(())
+        Ok((host_name, prev_status, status))
     }
 
     pub async fn relay_tunnel_data(

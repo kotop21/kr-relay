@@ -214,6 +214,7 @@ impl HubConnector for HttpHubConnector {
             }
         };
 
+        let mut hub_online = active_reg.is_some();
         let mut interval =
             tokio::time::interval(Duration::from_secs(hub_cfg.heartbeat_interval_secs));
         interval.tick().await;
@@ -230,32 +231,57 @@ impl HubConnector for HttpHubConnector {
                     }
                 }
                 () = notify.notified() => {
-                    if let Some(reg) = active_reg.as_ref()
-                        && let Err(err) = Self::heartbeat(&client, &endpoint, reg, rooms).await
-                    {
-                        tracing::warn!(error = %err, "kr-hub immediate heartbeat failed");
+                    if let Some(reg) = active_reg.as_ref() {
+                        match Self::heartbeat(&client, &endpoint, reg, rooms).await {
+                            Ok(true) => {
+                                if !hub_online {
+                                    tracing::info!("[HUB] Reconnected to kr-hub ({})", reg.display_name);
+                                    hub_online = true;
+                                }
+                            }
+                            Ok(false) => {
+                                tracing::warn!("[HUB] Session expired on kr-hub; re-registering...");
+                                active_reg = None;
+                                hub_online = false;
+                            }
+                            Err(err) => {
+                                if hub_online {
+                                    tracing::warn!("[HUB] Lost connection to kr-hub ({endpoint}): {err}");
+                                    hub_online = false;
+                                }
+                            }
+                        }
                     }
                 }
                 _ = interval.tick() => {
                     if let Some(reg) = active_reg.as_ref() {
                         match Self::heartbeat(&client, &endpoint, reg, rooms).await {
-                            Ok(true) => {}
+                            Ok(true) => {
+                                if !hub_online {
+                                    tracing::info!("[HUB] Reconnected to kr-hub ({})", reg.display_name);
+                                    hub_online = true;
+                                }
+                            }
                             Ok(false) => {
-                                tracing::warn!("kr-hub forgot relay session; re-registering");
+                                tracing::warn!("[HUB] Session expired on kr-hub; re-registering...");
                                 active_reg = None;
+                                hub_online = false;
                             }
                             Err(err) => {
-                                tracing::warn!(error = %err, "kr-hub heartbeat failed");
+                                if hub_online {
+                                    tracing::warn!("[HUB] Lost connection to kr-hub ({endpoint}): {err}");
+                                    hub_online = false;
+                                }
                             }
                         }
                     } else if let Ok(reg) = Self::register(&client, &endpoint, server_cfg).await {
                         tracing::info!(
-                            relay_id = %reg.relay_id,
-                            region = %reg.region,
-                            display_name = %reg.display_name,
-                            "Re-registered with kr-hub"
+                            "[HUB] Reconnected to kr-hub (id={}, name='{}')",
+                            reg.relay_id,
+                            reg.display_name
                         );
                         active_reg = Some(reg);
+                        hub_online = true;
                     }
                 }
             }
